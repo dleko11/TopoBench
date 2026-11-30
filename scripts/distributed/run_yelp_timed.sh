@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Yelp follow-up for SCN as the simplicial model, plus timed reruns.
+# Yelp timing for SCN and EDHNN. Accuracy comes from the runs we already
+# have (ours, and Cluster-TNN's final runs in wandb project
+# final_yelp_partitioning_split_fixed_inductive, same liftings and settings);
+# what is missing is wall time measured the same way for both methods.
 #
 # 1. Our exact SCN and EDHNN, 5 seeds each, with lean evaluation (summed
-#    counts, no training-node diagnostics), so wall times are honest.
-#    Settings are the ones already selected: SCN constant lr 1e-2, projection
-#    dropout 0.5; EDHNN constant lr 3e-3, projection dropout 0, dropout 0.5.
-# 2. Cluster-TNN SCN and EDHNN, encoder-first (the fairness rule every other
-#    arm follows; for EDHNN, node features only), Optuna settings, with test
-#    (batched and 10-pass ensemble): seed 0 of each model first, then seeds
-#    1-4, one run per GPU.
+#    counts, no training-node diagnostics). Settings as selected before:
+#    SCN constant lr 1e-2, projection dropout 0.5; EDHNN constant lr 3e-3,
+#    projection dropout 0, dropout 0.5.
+# 2. Cluster-TNN SCN seed 0, encoder-first, alone on one GPU, with test
+#    (batched and 10-pass ensemble), for timing on the same hardware.
+#    (Cluster-TNN EDHNN's encoder-first timing on A100-40GB already exists.)
 #
 # Logged to wandb (topobench-scalability / partition-before-lift).
 #
@@ -51,71 +53,38 @@ for i in 0 1 2 3 4; do
     ours edhnn "$i" --lr 0.003 --proj-dropout 0 --dropout 0.5
 done
 
-ctnn() {  # model seed gpu
-    local model="$1" seed="$2" gpu="$3" name="yelp_${1}_ctnn_seed$2" settings
-    if [[ "$model" == "scn" ]]; then
-        settings=(
-            model=simplicial/scn transforms=liftings/graph2simplicial_default
-            "transforms/liftings/graph2simplicial@transforms.graph2simplicial_lifting=clique_selective"
-            transforms.graph2simplicial_lifting.complex_dim=2
-            transforms.graph2simplicial_lifting.feature_lifting=null
-            +model.feature_encoder.encoder_first=true
-            optimizer.parameters.lr=0.001 model.feature_encoder.proj_dropout=0.3
-        )
-    else
-        settings=(
-            model=hypergraph/edgnn transforms=liftings/graph2hypergraph_default
-            "transforms/liftings/graph2hypergraph@transforms.graph2hypergraph_lifting=khop_large_scale"
-            transforms.graph2hypergraph_lifting.feature_lifting=null
-            "+model.feature_encoder.selected_dimensions=[0]"
-            optimizer.parameters.lr=0.0001 model.feature_encoder.proj_dropout=0
-            model.backbone.dropout=0.5
-        )
-    fi
-    local start end status
-    start=$(date +%s.%N)
-    CUDA_VISIBLE_DEVICES="$gpu" "$PY" -m topobench \
-        dataset=graph/yelp_for_partitioning "${settings[@]}" \
-        trainer=gpu "trainer.devices=[0]" \
-        optimizer.parameters.weight_decay=0 \
-        model.feature_encoder.out_channels=128 \
-        dataset.dataloader_params.batch_size=1 \
-        dataset.dataloader_params.num_workers=1 \
-        dataset.split_params.split_type=fixed \
-        dataset.split_params.learning_setting=inductive seed="$seed" \
-        dataset.loader.parameters.stream.q=20 \
-        ++dataset.loader.parameters.stream.q_val=20 \
-        ++dataset.loader.parameters.stream.q_test=20 \
-        dataset.loader.parameters.cluster.num_parts=7000 \
-        trainer.max_epochs=300 trainer.min_epochs=1 \
-        trainer.check_val_every_n_epoch=5 callbacks.early_stopping.patience=5 \
-        "test_inference.protocols=[batched,ensemble]" \
-        +trainer.enable_progress_bar=false extras.enforce_tags=false \
-        paths.data_dir="$DATA_DIR" \
-        logger=wandb logger.wandb.project="$PROJECT" \
-        +logger.wandb.entity="$ENTITY" logger.wandb.group="yelp-${model}-ctnn" \
-        +logger.wandb.name="$name" \
-        hydra.run.dir="$OUT/ctnn/runs/$name" > "$OUT/logs/$name.log" 2>&1
-    status=$?
-    end=$(date +%s.%N)
-    echo "$name status=$status start=$start end=$end" >> "$OUT/ctnn_wall.txt"
-    log "$name exit $status"
-}
-
-ctnn scn 0 0 &
-ctnn edhnn 0 1 &
-wait
-queue=()
-for model in scn edhnn; do
-    for seed in 1 2 3 4; do queue+=("$model $seed"); done
-done
-for gpu in $(seq 0 $((NPROC - 1))); do
-    (
-        for ((j = gpu; j < ${#queue[@]}; j += NPROC)); do
-            read -r model seed <<< "${queue[$j]}"
-            ctnn "$model" "$seed" "$gpu"
-        done
-    ) &
-done
-wait
+name=yelp_scn_ctnn_seed0
+start=$(date +%s.%N)
+CUDA_VISIBLE_DEVICES=0 "$PY" -m topobench \
+    dataset=graph/yelp_for_partitioning model=simplicial/scn \
+    transforms=liftings/graph2simplicial_default \
+    "transforms/liftings/graph2simplicial@transforms.graph2simplicial_lifting=clique_selective" \
+    transforms.graph2simplicial_lifting.complex_dim=2 \
+    transforms.graph2simplicial_lifting.feature_lifting=null \
+    +model.feature_encoder.encoder_first=true \
+    trainer=gpu "trainer.devices=[0]" \
+    optimizer.parameters.lr=0.001 optimizer.parameters.weight_decay=0 \
+    model.feature_encoder.out_channels=128 \
+    model.feature_encoder.proj_dropout=0.3 \
+    dataset.dataloader_params.batch_size=1 \
+    dataset.dataloader_params.num_workers=1 \
+    dataset.split_params.split_type=fixed \
+    dataset.split_params.learning_setting=inductive seed=0 \
+    dataset.loader.parameters.stream.q=20 \
+    ++dataset.loader.parameters.stream.q_val=20 \
+    ++dataset.loader.parameters.stream.q_test=20 \
+    dataset.loader.parameters.cluster.num_parts=7000 \
+    trainer.max_epochs=300 trainer.min_epochs=1 \
+    trainer.check_val_every_n_epoch=5 callbacks.early_stopping.patience=5 \
+    "test_inference.protocols=[batched,ensemble]" \
+    +trainer.enable_progress_bar=false extras.enforce_tags=false \
+    paths.data_dir="$DATA_DIR" \
+    logger=wandb logger.wandb.project="$PROJECT" \
+    +logger.wandb.entity="$ENTITY" logger.wandb.group=yelp-scn-ctnn \
+    +logger.wandb.name="$name" \
+    hydra.run.dir="$OUT/ctnn/runs/$name" > "$OUT/logs/$name.log" 2>&1
+status=$?
+end=$(date +%s.%N)
+echo "$name status=$status start=$start end=$end" >> "$OUT/ctnn_wall.txt"
+log "$name exit $status"
 touch "$OUT/DONE"
