@@ -187,6 +187,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wandb-entity", default="topobench-scalability")
     parser.add_argument("--wandb-group", default=None)
     parser.add_argument("--wandb-name", default=None)
+    parser.add_argument(
+        "--train-diagnostics",
+        action="store_true",
+        help="At every check also score the training nodes (in the full "
+        "graph and, for inductive data, the training graph). Costly on "
+        "large graphs, so off by default; timed runs should leave it off.",
+    )
     parser.add_argument("--val-every", type=int, default=5)
     parser.add_argument("--patience", type=int, default=5)
     parser.add_argument(
@@ -613,8 +620,9 @@ def train(
 
     For inductive datasets ``runner`` covers the training graph and
     ``eval_runner`` the full graph used for validation and test. Each check
-    then also records the training-node metric in both graphs, which
-    separates a train/test structure shift from under- or overfitting.
+    can then also record the training-node metric in both graphs
+    (``--train-diagnostics``), which separates a train/test structure shift
+    from under- or overfitting.
 
     Returns
     -------
@@ -687,22 +695,33 @@ def train(
             continue
         model.eval()
         eval_start = time.perf_counter()
-        train_full, val, test = evaluate(
-            eval_runner, distributed, metric, num_classes, splits=(0, 1, 2)
+        diagnostics = args.train_diagnostics
+        scores = evaluate(
+            eval_runner,
+            distributed,
+            metric,
+            num_classes,
+            splits=(0, 1, 2) if diagnostics else (1, 2),
         )
+        val, test = scores[-2:]
         eval_seconds = time.perf_counter() - eval_start
         check = {
             "epoch": epoch,
             "val": val,
             "test": test,
-            "train": train_full,
             "eval_seconds": eval_seconds,
         }
-        if inductive:
-            # Same training nodes, evaluated inside the training graph.
-            (check["train_in_train_graph"],) = evaluate(
-                runner, distributed, metric, num_classes, splits=(0,)
-            )
+        logged = {}
+        if diagnostics:
+            check["train"] = logged[f"train/{metric}"] = scores[0]
+            if inductive:
+                # Same training nodes, evaluated inside the training graph.
+                (check["train_in_train_graph"],) = evaluate(
+                    runner, distributed, metric, num_classes, splits=(0,)
+                )
+                logged[f"train/{metric}_in_train_graph"] = check[
+                    "train_in_train_graph"
+                ]
         check["elapsed_seconds"] = time.perf_counter() - wall_start
         elapsed = check["elapsed_seconds"]
         checks.append(check)
@@ -711,16 +730,7 @@ def train(
                 {
                     f"val/{metric}": val,
                     f"test/{metric}": test,
-                    f"train/{metric}": train_full,
-                    **(
-                        {
-                            f"train/{metric}_in_train_graph": check[
-                                "train_in_train_graph"
-                            ]
-                        }
-                        if inductive
-                        else {}
-                    ),
+                    **logged,
                     "time/eval_seconds": eval_seconds,
                     "time/elapsed_seconds": elapsed,
                 },
