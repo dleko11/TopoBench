@@ -1,4 +1,4 @@
-"""Halo-augmented partitioned clique lifting with unique cell ownership.
+"""Halo-augmented partitioned lifting with unique cell ownership.
 
 Each simulated worker owns the nodes a partition assigns to it (its core). It
 lifts the subgraph induced on its core and one-hop halo, then keeps the cells
@@ -9,6 +9,12 @@ partition the global clique complex exactly, while no worker builds it.
 Faces of owned cells that another worker owns are *ghost faces*. Their
 owner-side index is resolved once at setup by vertex-tuple key, which stands
 in for a one-time index request to the owner.
+
+The cell domain (``domain="cell"``) uses rings, the chordless cycles of
+length ``3..K``, as 2-cells (``topobench.distributed.rings``). A ring is
+owned by the worker of its lowest-ranked vertex and found from a
+``K // 2``-hop halo; its faces are its boundary edges. Rank-2 cells are then
+``(n, K)`` vertex walks padded with ``-1``.
 """
 
 from __future__ import annotations
@@ -78,6 +84,74 @@ def encode_simplices(simplices: torch.Tensor, num_nodes: int) -> torch.Tensor:
     for column in range(width):
         keys = keys * num_nodes + simplices[:, column]
     return keys
+
+
+def cell_faces(
+    cells: torch.Tensor, rank: int, domain: str = "simplicial"
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """List the codimension-one faces of each cell of a rank.
+
+    Parameters
+    ----------
+    cells : torch.Tensor
+        Cells of rank ``rank``.
+    rank : int
+        Cell rank, at least 1.
+    domain : {"simplicial", "cell"}, optional
+        Simplices drop one vertex; rings (cell rank 2) list their edges.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        Faces as sorted vertex tuples and the index of each face's cell.
+    """
+    if domain == "cell" and rank == 2:
+        from topobench.distributed.rings import ring_edges
+
+        return ring_edges(cells)
+    return drop_one_faces(cells)
+
+
+def cell_scale(rank: int, domain: str = "simplicial") -> int:
+    """``ProjectionSum``'s multiplicity: ``x_k(c) = scale * sum_{v in c} x_0(v)``.
+
+    Parameters
+    ----------
+    rank : int
+        Cell rank.
+    domain : {"simplicial", "cell"}, optional
+        A rank-k simplex has ``k!``; a ring has 2 (each vertex is in two of
+        its edges), whatever its length.
+
+    Returns
+    -------
+    int
+        The scale.
+    """
+    if domain == "cell":
+        return 2 if rank == 2 else 1
+    return math.factorial(rank)
+
+
+def cell_keys(cells: torch.Tensor, num_nodes: int) -> torch.Tensor:
+    """Order-preserving int64 keys of cells' vertex sets (padding ``-1`` allowed).
+
+    Parameters
+    ----------
+    cells : torch.Tensor
+        ``(n, w)`` vertex rows, possibly padded with ``-1``.
+    num_nodes : int
+        Number of graph nodes.
+
+    Returns
+    -------
+    torch.Tensor
+        One key per cell; equal keys mean equal vertex sets.
+    """
+    if not bool((cells < 0).any()):
+        return encode_simplices(cells.sort(dim=1).values, num_nodes)
+    shifted = torch.where(cells < 0, num_nodes, cells).sort(dim=1).values
+    return encode_simplices(shifted, num_nodes + 1)
 
 
 def drop_one_faces(cells: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -319,6 +393,8 @@ class WorkerShard:
         by ownership.
     lift_seconds : float
         Wall time of the local lifting.
+    domain : str
+        ``"simplicial"`` (clique complex) or ``"cell"`` (ring complex).
     """
 
     worker: int
@@ -327,6 +403,7 @@ class WorkerShard:
     owned: list[torch.Tensor]
     lifted_counts: list[int]
     lift_seconds: float
+    domain: str = "simplicial"
 
 
 def build_shard(
@@ -334,8 +411,11 @@ def build_shard(
     edges: torch.Tensor,
     part: torch.Tensor,
     complex_dim: int,
+    domain: str = "simplicial",
+    max_length: int = 4,
+    rank: torch.Tensor | None = None,
 ) -> WorkerShard:
-    """Lift a worker's core plus one-hop halo and keep the cells it owns.
+    """Lift a worker's core plus halo and keep the cells it owns.
 
     Parameters
     ----------
@@ -346,13 +426,23 @@ def build_shard(
     part : torch.Tensor
         Worker id of every node.
     complex_dim : int
-        Maximum simplex rank.
+        Maximum simplex rank (2 for the cell domain).
+    domain : {"simplicial", "cell"}, optional
+        Clique complex with a one-hop halo, or ring complex with a
+        ``max_length // 2``-hop halo.
+    max_length : int, optional
+        Longest ring (cell domain).
+    rank : torch.Tensor, optional
+        Global vertex order that fixes ring owners (cell domain); defaults
+        to ``degree_rank``.
 
     Returns
     -------
     WorkerShard
         The worker's lifted and owned cells.
     """
+    if domain == "cell":
+        return _build_ring_shard(worker, edges, part, max_length, rank)
     in_core = part == worker
     src, dst = edges
     touches_core = in_core[src] | in_core[dst]
@@ -382,6 +472,40 @@ def build_shard(
         owned=owned,
         lifted_counts=[cells.size(0) for cells in simplices],
         lift_seconds=seconds,
+    )
+
+
+def _build_ring_shard(worker, edges, part, max_length, rank):
+    """Ring-complex shard: owned nodes, edges (lowest endpoint) and rings."""
+    from topobench.distributed.rings import degree_rank, worker_rings
+
+    num_nodes = part.numel()
+    if rank is None:
+        rank = degree_rank(edges, num_nodes)
+    in_core = part == worker
+    core = in_core.nonzero().flatten()
+    start = time.perf_counter()
+    rings, local = worker_rings(
+        edges, num_nodes, part, worker, max_length, rank
+    )
+    seconds = time.perf_counter() - start
+    is_local = torch.zeros(num_nodes, dtype=torch.bool)
+    is_local[local] = True
+    halo = (is_local & ~in_core).nonzero().flatten()
+    owned = [
+        core.view(-1, 1),
+        edges[:, in_core[edges[0]]].t().contiguous(),
+        rings,
+    ]
+    local_edges = int((is_local[edges[0]] & is_local[edges[1]]).sum())
+    return WorkerShard(
+        worker=worker,
+        core=core,
+        halo=halo,
+        owned=owned,
+        lifted_counts=[local.numel(), local_edges, rings.size(0)],
+        lift_seconds=seconds,
+        domain="cell",
     )
 
 
@@ -439,6 +563,8 @@ class HaloPlan:
         Distributed boundary matrices for ranks ``1..complex_dim``.
     resolve_seconds : float
         Wall time spent resolving ghost faces.
+    domain : str
+        ``"simplicial"`` or ``"cell"``.
     """
 
     num_nodes: int
@@ -449,6 +575,7 @@ class HaloPlan:
     offsets: list[torch.Tensor]
     incidences: dict[int, IncidencePlan]
     resolve_seconds: float
+    domain: str = "simplicial"
 
     def cells(self, rank: int) -> torch.Tensor:
         """Return all owned cells of a rank in owner-major order.
@@ -536,6 +663,8 @@ def build_halo_plan(
     num_nodes: int,
     part: torch.Tensor,
     complex_dim: int = 2,
+    domain: str = "simplicial",
+    max_length: int = 4,
 ) -> HaloPlan:
     """Lift every worker locally and wire up the distributed incidences.
 
@@ -549,6 +678,10 @@ def build_halo_plan(
         Worker id of every node.
     complex_dim : int, optional
         Maximum simplex rank.
+    domain : {"simplicial", "cell"}, optional
+        Clique complex or ring complex.
+    max_length : int, optional
+        Longest ring (cell domain).
 
     Returns
     -------
@@ -557,8 +690,16 @@ def build_halo_plan(
     """
     edges = canonical_edges(edge_index, num_nodes)
     num_parts = int(part.max()) + 1
+    rank_order = None
+    if domain == "cell":
+        from topobench.distributed.rings import degree_rank
+
+        complex_dim = 2
+        rank_order = degree_rank(edges, num_nodes)
     shards = [
-        build_shard(worker, edges, part, complex_dim)
+        build_shard(
+            worker, edges, part, complex_dim, domain, max_length, rank_order
+        )
         for worker in range(num_parts)
     ]
 
@@ -569,6 +710,9 @@ def build_halo_plan(
         offsets.append(
             torch.cat([torch.zeros(1, dtype=torch.long), counts.cumsum(0)])
         )
+        if domain == "cell" and rank == 2:
+            keys.append(None)  # rings are never faces
+            continue
         rank_keys = [
             encode_simplices(shard.owned[rank], num_nodes) for shard in shards
         ]
@@ -586,7 +730,7 @@ def build_halo_plan(
         face_offsets = offsets[rank - 1]
         for worker, shard in enumerate(shards):
             cofaces = shard.owned[rank]
-            faces, columns = drop_one_faces(cofaces)
+            faces, columns = cell_faces(cofaces, rank, domain)
             index, owners = _resolve_at_owners(
                 faces, part, keys[rank - 1], face_offsets, num_nodes
             )
@@ -626,6 +770,7 @@ def build_halo_plan(
         offsets=offsets,
         incidences=incidences,
         resolve_seconds=time.perf_counter() - start,
+        domain=domain,
     )
 
 
@@ -658,7 +803,7 @@ def lift_input_features(
     per_shard = [
         lift_shard_features(shard, x_0, plan.num_nodes, chunk_size)
         for shard in plan.shards
-    ]
+    ]  # each shard carries its domain
     return [
         torch.cat([features[rank] for features in per_shard])
         for rank in range(plan.complex_dim + 1)
@@ -694,18 +839,21 @@ def lift_shard_features(
     local[shard.core] = True
     local[shard.halo] = True
     lifted = []
+    padded = torch.cat([x_0, x_0.new_zeros((1, x_0.size(1)))])
     for rank, cells in enumerate(shard.owned):
-        if not bool(local[cells].all()):
+        if not bool(local[cells[cells >= 0]].all()):
             raise RuntimeError(
                 f"Worker {shard.worker} needs features outside its halo."
             )
+        cells = torch.where(cells < 0, num_nodes, cells)  # padding -> zeros
+        scale = cell_scale(rank, shard.domain)
         out = torch.empty((cells.size(0), x_0.size(1)), dtype=x_0.dtype)
         for start in range(0, cells.size(0), chunk_size):
             block = cells[start : start + chunk_size]
-            values = x_0[block[:, 0]].clone()
+            values = padded[block[:, 0]].clone()
             for column in range(1, block.size(1)):
-                values += x_0[block[:, column]]
-            out[start : start + chunk_size] = values * math.factorial(rank)
+                values += padded[block[:, column]]
+            out[start : start + chunk_size] = values * scale
         lifted.append(out)
     return lifted
 

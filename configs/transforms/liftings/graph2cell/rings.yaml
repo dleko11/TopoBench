@@ -1,0 +1,8 @@
+transform_type: 'lifting'
+transform_name: "CellRingLifting"
+complex_dim: 2
+max_cell_length: 4
+feature_lifting: ProjectionSum
+# Required for all liftings to make the pipeline executable
+preserve_edge_attr: False
+neighborhoods: ${oc.select:model.backbone.neighborhoods,null}

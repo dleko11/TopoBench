@@ -337,6 +337,83 @@ def hodge_operators(
     )
 
 
+def encode_inputs(model, features, graph_norm, encode=None) -> list:
+    """Evaluate the per-rank input encoders on partitioned signals.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        Model with TopoBench's ``AllCellFeatureEncoder`` as ``feature_encoder``.
+    features : list[torch.Tensor] or None
+        Input features per rank (unused when ``encode`` is given).
+    graph_norm : callable or None
+        ``graph_norm(norm_module, x, rank)`` with whole-graph statistics.
+    encode : callable, optional
+        ``encode(rank)`` returning the encoder output directly.
+
+    Returns
+    -------
+    list[torch.Tensor]
+        Encoder output per rank.
+    """
+    encoded = []
+    for rank in RANKS:
+        if encode is not None:
+            hidden = encode(rank)
+        else:
+            encoder = getattr(model.feature_encoder, f"encoder_{rank}")
+            hidden = graph_norm(encoder.BN, features[rank], rank)
+            hidden = encoder.dropout(encoder.relu(encoder.linear(hidden)))
+        encoded.append(hidden)
+    return encoded
+
+
+def wrap_and_read_out(model, x, encoded, boundary, stages) -> dict:
+    """Apply the wrapper's residual LayerNorms and ``PropagateSignalDown``.
+
+    Parameters
+    ----------
+    model : torch.nn.Module
+        Model with ``backbone`` (a TopoBench wrapper) and ``readout``.
+    x : list[torch.Tensor]
+        Backbone outputs per rank.
+    encoded : list[torch.Tensor]
+        Encoder outputs per rank (the residual inputs).
+    boundary : dict
+        Boundary operators for ranks 1 and 2, providing ``fold``.
+    stages : dict
+        Stage outputs, extended in place.
+
+    Returns
+    -------
+    dict
+        ``stages`` with backbone, readout and logits entries.
+    """
+    wrapper = model.backbone
+    if wrapper.residual_connections:
+        x = [
+            getattr(wrapper, f"ln_{rank}")(x[rank] + encoded[rank])
+            for rank in RANKS
+        ]
+    for rank in RANKS:
+        stages[f"backbone/x_{rank}"] = x[rank]
+
+    readout = model.readout
+    for rank in readout.dimensions:
+        conv = getattr(readout, f"agg_conv_{rank}")
+        if conv.att or conv.aggr_norm or conv.update_func is not None:
+            raise NotImplementedError("Only plain sum convolutions.")
+        aggregated = boundary[rank].fold(torch.mm(x[rank], conv.weight))
+        aggregated = getattr(readout, f"ln_{rank}")(aggregated)
+        x[rank - 1] = getattr(readout, f"projector_{rank}")(
+            torch.cat([aggregated, x[rank - 1]], dim=1)
+        )
+    stages["readout/x_1"] = x[1]
+    stages["readout/x_0"] = x[0]
+    stages["logits"] = readout.linear(x[0])
+    return stages
+
+
 def scn_forward(
     model: SCNNodeClassifier,
     features: list[torch.Tensor],
@@ -372,46 +449,14 @@ def scn_forward(
     dict
         Stage name to tensor.
     """
-    stages = {}
-    encoded = []
-    for rank in RANKS:
-        if encode is not None:
-            hidden = encode(rank)
-        else:
-            encoder = getattr(model.feature_encoder, f"encoder_{rank}")
-            hidden = graph_norm(encoder.BN, features[rank], rank)
-            hidden = encoder.dropout(encoder.relu(encoder.linear(hidden)))
-        encoded.append(hidden)
-        stages[f"encoder/x_{rank}"] = hidden
-
-    wrapper = model.backbone
+    encoded = encode_inputs(model, features, graph_norm, encode)
+    stages = {f"encoder/x_{rank}": encoded[rank] for rank in RANKS}
     x = list(encoded)
-    for index, layer in enumerate(wrapper.backbone.layers):
+    for index, layer in enumerate(model.backbone.backbone.layers):
         x = list(layer(*x, operators))
         for rank in RANKS:
             stages[f"layer{index}/x_{rank}"] = x[rank]
-    if wrapper.residual_connections:
-        x = [
-            getattr(wrapper, f"ln_{rank}")(x[rank] + encoded[rank])
-            for rank in RANKS
-        ]
-    for rank in RANKS:
-        stages[f"backbone/x_{rank}"] = x[rank]
-
-    readout = model.readout
-    for rank in readout.dimensions:
-        conv = getattr(readout, f"agg_conv_{rank}")
-        if conv.att or conv.aggr_norm or conv.update_func is not None:
-            raise NotImplementedError("Only plain sum convolutions.")
-        aggregated = boundary[rank].fold(torch.mm(x[rank], conv.weight))
-        aggregated = getattr(readout, f"ln_{rank}")(aggregated)
-        x[rank - 1] = getattr(readout, f"projector_{rank}")(
-            torch.cat([aggregated, x[rank - 1]], dim=1)
-        )
-    stages["readout/x_1"] = x[1]
-    stages["readout/x_0"] = x[0]
-    stages["logits"] = readout.linear(x[0])
-    return stages
+    return wrap_and_read_out(model, x, encoded, boundary, stages)
 
 
 def align_to_reference(

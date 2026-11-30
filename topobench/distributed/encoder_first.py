@@ -20,6 +20,10 @@ the rank-k cells containing both ``u`` and ``v`` (only edges can be such
 pairs in a clique complex). The variance after centering with GraphNorm's
 learnable scale ``s`` is ``E[x^2] - 2 s mean^2 + s^2 mean^2``. The function
 and its gradients equal those of the lifted pipeline; only rounding differs.
+
+The same holds for ring complexes with scale 2 in place of ``k!`` for the
+rings (each ring vertex lies on two of its edges); rings are rows padded
+with ``-1``, and padding contributes nothing.
 """
 
 from __future__ import annotations
@@ -63,14 +67,14 @@ def _pair_counts(
     if width < 2 or cells.size(0) == 0:
         empty = cells.new_empty(0)
         return empty, empty, empty
-    pairs = torch.cat(
-        [
-            cells[:, i] * num_nodes + cells[:, j]
-            for i in range(width)
-            for j in range(i + 1, width)
-        ]
-    )
-    keys, counts = torch.unique(pairs, return_counts=True)
+    pairs = []
+    for i in range(width):
+        for j in range(i + 1, width):
+            a, b = cells[:, i], cells[:, j]
+            valid = (a >= 0) & (b >= 0)
+            a, b = a[valid], b[valid]
+            pairs.append(torch.minimum(a, b) * num_nodes + torch.maximum(a, b))
+    keys, counts = torch.unique(torch.cat(pairs), return_counts=True)
     return keys // num_nodes, keys % num_nodes, counts
 
 
@@ -93,6 +97,9 @@ class EncoderFirst:
         Sums a tensor across processes (identity on one process).
     chunk_size : int, optional
         Vertex pairs processed at a time for the second moment.
+    scales : list[int], optional
+        ``ProjectionSum`` multiplicity per rank (``k!`` for simplices, the
+        default; 2 for rings, see ``halo.cell_scale``).
     """
 
     def __init__(
@@ -103,11 +110,19 @@ class EncoderFirst:
         dtype: torch.dtype,
         reduce: Callable[[torch.Tensor], torch.Tensor] | None = None,
         chunk_size: int = 8192,
+        scales: list[int] | None = None,
     ) -> None:
         self.model = model
         self.x_0 = x_0.to(dtype)
         self.cells = cells
         self.dtype = dtype
+        self.scales = scales or [math.factorial(rank) for rank in RANKS]
+        # Padded rings read a zero row appended after the last node.
+        self.padded = [bool((c < 0).any()) for c in cells]
+        self.index = [
+            torch.where(c < 0, x_0.size(0), c) if padded else c
+            for c, padded in zip(cells, self.padded, strict=True)
+        ]
         reduce = reduce or (lambda t: t)
         self.moments = [
             self._moments(rank, cells[rank], reduce, chunk_size)
@@ -124,7 +139,9 @@ class EncoderFirst:
         """
         x = self.x_0.double()
         num_nodes = x.size(0)
-        degree = torch.bincount(cells.flatten(), minlength=num_nodes).double()
+        degree = torch.bincount(
+            cells[cells >= 0], minlength=num_nodes
+        ).double()
         first = (degree.unsqueeze(1) * x).sum(dim=0)
         second = (degree.unsqueeze(1) * x * x).sum(dim=0)
         left, right, counts = _pair_counts(cells, num_nodes)
@@ -140,7 +157,7 @@ class EncoderFirst:
             torch.tensor([float(cells.size(0))], device=x.device)
         ).double()
         count = count.clamp(min=1)
-        scale = math.factorial(rank)
+        scale = self.scales[rank]
         return scale * totals[0] / count, scale**2 * totals[1] / count
 
     def encode(self, rank: int) -> torch.Tensor:
@@ -168,8 +185,11 @@ class EncoderFirst:
         shift = (norm.bias - gain * norm.mean_scale * mean) @ linear.weight.t()
         shift = shift + linear.bias
         per_node = self.x_0 @ matrix
-        cells = self.cells[rank]
-        summed = per_node[cells].sum(dim=1) * math.factorial(rank)
+        if self.padded[rank]:
+            per_node = torch.cat(
+                [per_node, per_node.new_zeros((1, per_node.size(1)))]
+            )
+        summed = per_node[self.index[rank]].sum(dim=1) * self.scales[rank]
         return encoder.dropout(encoder.relu(summed + shift))
 
 

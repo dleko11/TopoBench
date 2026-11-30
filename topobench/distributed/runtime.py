@@ -28,13 +28,13 @@ from topobench.distributed.encoder_first import EncoderFirst
 from topobench.distributed.halo import (
     WorkerShard,
     build_shard,
-    drop_one_faces,
+    cell_faces,
+    cell_scale,
     encode_simplices,
     lift_shard_features,
 )
 from topobench.distributed.scn import (
     RANKS,
-    SCNNodeClassifier,
     hodge_operators,
     scn_forward,
 )
@@ -273,6 +273,9 @@ def build_local_plan(
     device: torch.device,
     dtype: torch.dtype,
     complex_dim: int = 2,
+    domain: str = "simplicial",
+    max_length: int = 4,
+    rank_order: torch.Tensor | None = None,
 ) -> LocalPlan:
     """Lift this process's piece and wire up its exchanges.
 
@@ -290,6 +293,13 @@ def build_local_plan(
         Dtype of the local matrices.
     complex_dim : int, optional
         Maximum simplex rank.
+    domain : {"simplicial", "cell"}, optional
+        Clique complex or ring complex (2-cells = chordless cycles).
+    max_length : int, optional
+        Longest ring (cell domain).
+    rank_order : torch.Tensor, optional
+        Global vertex order fixing ring owners (cell domain; defaults to
+        decreasing degree, which every process computes identically).
 
     Returns
     -------
@@ -304,11 +314,18 @@ def build_local_plan(
     me, world = dist.get_rank(), dist.get_world_size()
     timings = {}
     start = time.perf_counter()
-    shard = build_shard(me, edges, part, complex_dim)
+    shard = build_shard(
+        me, edges, part, complex_dim, domain, max_length, rank_order
+    )
     timings["lift_seconds"] = time.perf_counter() - start
 
     start = time.perf_counter()
-    keys = [encode_simplices(cells, num_nodes) for cells in shard.owned]
+    keys = [
+        None  # rings are never faces
+        if domain == "cell" and rank == complex_dim
+        else encode_simplices(cells, num_nodes)
+        for rank, cells in enumerate(shard.owned)
+    ]
     counts = torch.tensor(
         [cells.size(0) for cells in shard.owned], device=device
     )
@@ -316,7 +333,7 @@ def build_local_plan(
     traffic = TrafficLog()
     boundary = {}
     for rank in range(1, complex_dim + 1):
-        faces, columns = drop_one_faces(shard.owned[rank])
+        faces, columns = cell_faces(shard.owned[rank], rank, domain)
         owners = part[faces[:, 0]]
         face_keys = encode_simplices(faces, num_nodes)
         is_ghost = owners != me
@@ -388,12 +405,12 @@ def build_local_plan(
     )
 
 
-class DistributedSCN:
-    """SCN forward over this process's owned cells.
+class DistributedModel:
+    """SCN or CWN forward over this process's owned cells.
 
     Parameters
     ----------
-    model : SCNNodeClassifier
+    model : SCNNodeClassifier or CWNNodeClassifier
         Model replica (identical on every process).
     plan : LocalPlan
         This process's piece of the complex.
@@ -409,26 +426,36 @@ class DistributedSCN:
         Evaluate the input encoders from node features (exact; the lifted
         input features are never built). GraphNorm's statistics become
         all-reduced sums computed once.
+    architecture : {"scn", "cwn"}, optional
+        Which backbone ``model`` carries.
     """
 
     def __init__(
         self,
-        model: SCNNodeClassifier,
+        model,
         plan: LocalPlan,
         x_0: torch.Tensor,
         num_nodes: int,
         device: torch.device,
         dtype: torch.dtype,
         encoder_first: bool = False,
+        architecture: str = "scn",
     ) -> None:
         self.model = model
         self.plan = plan
+        self.architecture = architecture
         self.encoder = None
+        domain = plan.shard.domain
         if encoder_first:
             cells = [c.to(device) for c in plan.shard.owned]
             self.features = None
             self.encoder = EncoderFirst(
-                model, x_0.to(device), cells, dtype, reduce=_sum_across
+                model,
+                x_0.to(device),
+                cells,
+                dtype,
+                reduce=_sum_across,
+                scales=[cell_scale(rank, domain) for rank in RANKS],
             )
             local_counts = [c.size(0) for c in cells]
         else:
@@ -437,8 +464,10 @@ class DistributedSCN:
                 for f in lift_shard_features(plan.shard, x_0, num_nodes)
             ]
             local_counts = [f.size(0) for f in self.features]
-        self.operators = hodge_operators(
-            plan.boundary, local_counts, dtype, device
+        self.operators = (
+            hodge_operators(plan.boundary, local_counts, dtype, device)
+            if architecture == "scn"
+            else None
         )
         self.global_counts = plan.global_counts
 
@@ -460,14 +489,29 @@ class DistributedSCN:
         dict
             Stage outputs for owned rows; ``logits`` are for core nodes.
         """
+        encode = None if self.encoder is None else self.encoder.encode
+        if self.architecture == "cwn":
+            from topobench.distributed.cwn import cwn_forward
+
+            return cwn_forward(
+                self.model,
+                self.features,
+                self.plan.boundary,
+                self._graph_norm,
+                encode=encode,
+            )
         return scn_forward(
             self.model,
             self.features,
             self.plan.boundary,
             self.operators,
             self._graph_norm,
-            encode=None if self.encoder is None else self.encoder.encode,
+            encode=encode,
         )
+
+
+class DistributedSCN(DistributedModel):
+    """SCN forward over this process's owned cells (see ``DistributedModel``)."""
 
 
 def _sum_across(value: torch.Tensor) -> torch.Tensor:
@@ -530,6 +574,7 @@ def gather_rows(values: torch.Tensor) -> torch.Tensor:
 
 __all__ = [
     "RANKS",
+    "DistributedModel",
     "DistributedSCN",
     "LocalPlan",
     "TorchDistBoundaryOperator",

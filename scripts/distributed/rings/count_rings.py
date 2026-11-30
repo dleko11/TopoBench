@@ -73,7 +73,9 @@ def count(edges: torch.Tensor, num_nodes: int, k: int, threads=None) -> dict:
         command = [str(binary), str(path), str(k)]
         if threads:
             command.append(str(threads))
-        out = subprocess.run(command, check=True, capture_output=True, text=True)
+        out = subprocess.run(
+            command, check=True, capture_output=True, text=True
+        )
     return json.loads(out.stdout)
 
 
@@ -91,7 +93,11 @@ def brute_force(edges: torch.Tensor, num_nodes: int, k: int) -> dict:
     for length in range(3, k + 1):
         total = 0
         for subset in itertools.combinations(range(num_nodes), length):
-            inside = [(a, b) for a, b in itertools.combinations(subset, 2) if (a, b) in adjacent]
+            inside = [
+                (a, b)
+                for a, b in itertools.combinations(subset, 2)
+                if (a, b) in adjacent
+            ]
             if len(inside) != length:
                 continue  # an induced cycle has exactly `length` edges
             degree = {v: 0 for v in subset}
@@ -127,7 +133,9 @@ def selftest(trials: int = 30, k: int = 6) -> None:
         slow = brute_force(edges, n, k)
         for key, value in slow.items():
             assert fast[key] == value, (trial, key, fast[key], value)
-    print(f"selftest: C++ counter matches brute force on {trials} random graphs (K={k})")
+    print(
+        f"selftest: C++ counter matches brute force on {trials} random graphs (K={k})"
+    )
 
 
 def main() -> None:
