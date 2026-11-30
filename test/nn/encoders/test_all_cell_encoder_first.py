@@ -8,17 +8,36 @@ import torch
 from torch_geometric.data import Data
 
 from topobench.nn.encoders.all_cell_encoder import AllCellFeatureEncoder
+from topobench.transforms.liftings.graph2cell.ring_lifting import (
+    CellRingLifting,
+)
 from topobench.transforms.liftings.graph2simplicial.clique_lifting import (
     SimplicialCliqueLiftingSelective,
 )
 
 
-def _union_batch(seed):
+def _lifting(kind):
+    if kind.startswith("rings"):
+        return CellRingLifting(
+            max_cell_length=int(kind[-1]),
+            threads=2,
+            feature_lifting="ProjectionSum",
+            neighborhoods=["up_adjacency-1", "down_incidence-2"],
+        )
+    return SimplicialCliqueLiftingSelective(
+        complex_dim=int(kind[-1]),
+        signed=False,
+        feature_lifting="ProjectionSum",
+        neighborhoods=["incidence-1", "incidence-2"],
+    )
+
+
+def _union_batch(seed, kind="clique2"):
     """Two disjoint random graphs lifted together, with graph ids."""
     sizes = (14, 11)
+    p = 0.45 if kind.startswith("clique") else 0.3  # sparser: longer rings
     graphs = [
-        nx.gnp_random_graph(n, 0.45, seed=seed + i)
-        for i, n in enumerate(sizes)
+        nx.gnp_random_graph(n, p, seed=seed + i) for i, n in enumerate(sizes)
     ]
     edges, offset, batch = [], 0, []
     for graph_id, graph in enumerate(graphs):
@@ -29,13 +48,7 @@ def _union_batch(seed):
     edge_index = torch.cat([edge_index, edge_index.flip(0)], dim=1)
     generator = torch.Generator().manual_seed(seed)
     x = torch.randint(-3, 4, (offset, 5), generator=generator).float()
-    lifting = SimplicialCliqueLiftingSelective(
-        complex_dim=2,
-        signed=False,
-        feature_lifting="ProjectionSum",
-        neighborhoods=["incidence-1", "incidence-2"],
-    )
-    data = lifting(Data(x=x, edge_index=edge_index))
+    data = _lifting(kind)(Data(x=x, edge_index=edge_index))
     batch_0 = torch.tensor(batch)
     incidence_1 = data.incidence_1.coalesce()
     rows, cols = incidence_1.indices()
@@ -53,10 +66,26 @@ def _union_batch(seed):
     return data
 
 
-@pytest.mark.parametrize("seed", [0, 1, 2])
-def test_encoder_first_matches_lifted_encoding(seed):
-    data = _union_batch(seed)
-    assert data.incidence_2.size(1) > 0, "test graph needs triangles"
+@pytest.mark.parametrize(
+    ("seed", "kind"),
+    [
+        (0, "clique2"),
+        (1, "clique2"),
+        (2, "clique2"),
+        (0, "clique3"),
+        (0, "rings4"),
+        (1, "rings5"),
+        (2, "rings6"),
+    ],
+)
+def test_encoder_first_matches_lifted_encoding(seed, kind):
+    data = _union_batch(seed, kind)
+    assert data.incidence_2.size(1) > 0, "test graph needs 2-cells"
+    if kind.startswith("rings"):
+        lengths = (data.ring_vertices >= 0).sum(1)
+        assert int(lengths.max()) > 3, (
+            "test graph needs rings beyond triangles"
+        )
     torch.manual_seed(seed)
     standard = AllCellFeatureEncoder(
         in_channels=[5, 5, 5], out_channels=4, selected_dimensions=[0, 1, 2]

@@ -26,8 +26,9 @@ class AllCellFeatureEncoder(AbstractFeatureEncoder):
     selected_dimensions : list[int], optional
         List of indexes to apply the BaseEncoders to (default: None).
     encoder_first : bool, optional
-        Compute the rank-1 and rank-2 encodings of a simplicial complex from
-        node features and the unsigned incidences, without the lifted
+        Compute the rank-1 and rank-2 encodings of a simplicial or cell
+        complex (2-cells bounded by edge cycles, e.g. triangles or rings)
+        from node features and the unsigned incidences, without the lifted
         ``x_1``/``x_2`` (use with ``feature_lifting=null``). Exact for the
         ``ProjectionSum`` feature lifting (default: False).
     **kwargs : dict, optional
@@ -110,7 +111,10 @@ class AllCellFeatureEncoder(AbstractFeatureEncoder):
         so each rank's pre-activation is the same incidence chain applied
         to per-node hidden vectors, plus a per-graph constant. GraphNorm's
         per-graph statistics of the lifted features are recovered from node
-        features, per-node cell counts and per-edge cell counts.
+        features, per-node cell counts and per-pair cell counts. Rank-2
+        cells may be triangles or any cycles (e.g. rings): ``ProjectionSum``
+        gives every 2-cell twice the sum of its vertices, and the pairs
+        include non-adjacent vertices of longer cycles.
 
         Parameters
         ----------
@@ -155,34 +159,26 @@ class AllCellFeatureEncoder(AbstractFeatureEncoder):
                 node_weight = torch.bincount(
                     ends.flatten(), minlength=num_nodes
                 ).to(torch.float64)
+                pairs = ends
                 pair_weight = torch.ones(
                     num_edges, dtype=torch.float64, device=x_0.device
                 )
                 cell_graph = edge_graph
                 factor = 1.0
             else:
-                rows2, cols2 = incidences[2].indices()
-                num_cells = incidences[2].size(1)
-                pair_weight = torch.bincount(rows2, minlength=num_edges).to(
-                    torch.float64
+                pairs, pair_weight, node_weight, cell_graph = (
+                    self._two_cell_statistics(
+                        incidences[2], ends, batch_0, num_nodes
+                    )
                 )
-                node_weight = torch.zeros(
-                    num_nodes, dtype=torch.float64, device=x_0.device
-                )
-                node_weight.index_add_(0, ends[:, 0], pair_weight)
-                node_weight.index_add_(0, ends[:, 1], pair_weight)
-                node_weight = node_weight / 2  # triangles containing v
-                order2 = torch.argsort(cols2 * num_edges + rows2)
-                first_edge = rows2[order2].view(num_cells, 3)[:, 0]
-                cell_graph = edge_graph[first_edge]
                 factor = 2.0
             data[f"x_{rank}"] = self._encode_rank(
                 encoder,
                 x_0,
                 batch_0,
                 num_graphs,
-                ends,
-                edge_graph,
+                pairs,
+                batch_0[pairs[:, 0]],
                 node_weight,
                 pair_weight,
                 cell_graph,
@@ -193,13 +189,78 @@ class AllCellFeatureEncoder(AbstractFeatureEncoder):
         return data
 
     @staticmethod
+    def _two_cell_statistics(incidence_2, ends, batch_0, num_nodes):
+        r"""Vertex pairs, per-pair and per-node counts of the 2-cells.
+
+        Works for any 2-cells bounded by a cycle of edges (triangles, rings):
+        a cell's vertices are its edges' endpoints, each appearing twice.
+
+        Parameters
+        ----------
+        incidence_2 : torch.Tensor
+            Unsigned ``(edges, 2-cells)`` incidence.
+        ends : torch.Tensor
+            Endpoints of every edge.
+        batch_0 : torch.Tensor
+            Graph id of every node.
+        num_nodes : int
+            Number of nodes.
+
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+            Distinct vertex pairs ``(P, 2)`` within some cell, the number of
+            cells containing each pair, the number of cells containing each
+            node, and the graph id of every cell.
+        """
+        rows, cols = incidence_2.indices()
+        num_cells = incidence_2.size(1)
+        endpoints = ends[rows]  # (nnz, 2)
+        cell_vertex = torch.unique(
+            cols.repeat_interleave(2) * num_nodes + endpoints.flatten()
+        )
+        cell_ids, vertex_ids = (
+            cell_vertex // num_nodes,
+            cell_vertex % num_nodes,
+        )
+        node_weight = torch.bincount(vertex_ids, minlength=num_nodes).to(
+            torch.float64
+        )
+        lengths = torch.bincount(cell_ids, minlength=num_cells)
+        width = int(lengths.max()) if num_cells else 0
+        slot = (
+            torch.arange(cell_ids.numel(), device=cell_ids.device)
+            - (lengths.cumsum(0) - lengths)[cell_ids]
+        )
+        vertices = torch.full(
+            (num_cells, width), -1, dtype=torch.long, device=cell_ids.device
+        )
+        vertices[cell_ids, slot] = vertex_ids  # sorted within each cell
+        keys = []
+        for i in range(width):
+            for j in range(i + 1, width):
+                valid = vertices[:, j] >= 0
+                keys.append(
+                    vertices[valid, i] * num_nodes + vertices[valid, j]
+                )
+        if keys:
+            keys, counts = torch.unique(torch.cat(keys), return_counts=True)
+        else:
+            keys = counts = cell_ids.new_empty(0)
+        pairs = torch.stack([keys // num_nodes, keys % num_nodes], dim=1)
+        cell_graph = (
+            batch_0[vertices[:, 0]] if num_cells else cell_ids.new_empty(0)
+        )
+        return pairs, counts.to(torch.float64), node_weight, cell_graph
+
+    @staticmethod
     def _encode_rank(
         encoder,
         x_0,
         batch_0,
         num_graphs,
-        ends,
-        edge_graph,
+        pairs,
+        pair_graph,
         node_weight,
         pair_weight,
         cell_graph,
@@ -220,24 +281,25 @@ class AllCellFeatureEncoder(AbstractFeatureEncoder):
             Graph id of every node.
         num_graphs : int
             Number of graphs in the batch.
-        ends : torch.Tensor
-            Endpoints of every edge.
-        edge_graph : torch.Tensor
-            Graph id of every edge.
+        pairs : torch.Tensor
+            Distinct vertex pairs ``(P, 2)`` that share a rank-k cell.
+        pair_graph : torch.Tensor
+            Graph id of every pair.
         node_weight : torch.Tensor
             Rank-k cells containing each node.
         pair_weight : torch.Tensor
-            Rank-k cells containing each edge's endpoints.
+            Rank-k cells containing each pair.
         cell_graph : torch.Tensor
             Graph id of every rank-k cell.
         factor : float
-            ``k!``, the ProjectionSum scale of a rank-k cell.
+            ProjectionSum scale of a rank-k cell (1 for edges, 2 for any
+            2-cell).
         incidences : dict
             Unsigned incidences by rank.
         rank : int
             Rank to encode.
         chunk_size : int, optional
-            Edges processed at a time for the pair term.
+            Pairs processed at a time for the pair term.
 
         Returns
         -------
@@ -253,12 +315,12 @@ class AllCellFeatureEncoder(AbstractFeatureEncoder):
         second = torch.zeros_like(first)
         first.index_add_(0, batch_0, node_weight.unsqueeze(1) * x)
         second.index_add_(0, batch_0, node_weight.unsqueeze(1) * x * x)
-        for start in range(0, ends.size(0), chunk_size):
+        for start in range(0, pairs.size(0), chunk_size):
             stop = start + chunk_size
-            pair = ends[start:stop]
+            pair = pairs[start:stop]
             second.index_add_(
                 0,
-                edge_graph[start:stop],
+                pair_graph[start:stop],
                 2
                 * pair_weight[start:stop].unsqueeze(1)
                 * x[pair[:, 0]]
