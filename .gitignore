@@ -212,3 +212,7 @@ result_BREC/
 # test temporary
 .test_tmp/
 uv.lock
+
+# compiled ring kernels
+topobench/distributed/_build/
+scripts/distributed/rings/count_rings
