@@ -889,6 +889,9 @@ def partition_weights(args, edge_index, num_nodes):
     """
     if args.node_weight == "none":
         return None
+    if args.model == "edhnn":  # work per hyperedge: its deg + 1 members
+        edges = canonical_edges(edge_index, num_nodes)
+        return 1 + torch.bincount(edges.flatten(), minlength=num_nodes)
     owned = None
     if args.model == "cwn" or (
         args.model == "sccnn" and args.complex_dim >= 3
