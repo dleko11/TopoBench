@@ -82,6 +82,10 @@ def _library() -> ctypes.CDLL:
             ctypes.c_int64, ptr, ptr, ptr, ctypes.c_int,
             ptr, ctypes.c_int64, ptr, ptr, ctypes.c_int,
         ]  # fmt: skip
+        lib.cliques_count.restype = ctypes.c_int64
+        lib.cliques_count.argtypes = lib.rings_count.argtypes
+        lib.cliques_list.restype = None
+        lib.cliques_list.argtypes = lib.rings_list.argtypes
         _LIB = lib
         return lib
 
@@ -184,6 +188,104 @@ def chordless_rings(
             threads,
         )  # fmt: skip
     return rings, counts
+
+
+def cliques(
+    edges: torch.Tensor,
+    num_nodes: int,
+    size: int,
+    rank: torch.Tensor | None = None,
+    starts: torch.Tensor | None = None,
+    threads: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Enumerate the ``size``-cliques whose lowest-ranked vertex is a start.
+
+    Parameters
+    ----------
+    edges : torch.Tensor
+        Canonical ``(2, m)`` edges.
+    num_nodes : int
+        Number of nodes.
+    size : int
+        Clique size (4 for tetrahedra).
+    rank : torch.Tensor, optional
+        Total vertex order; defaults to increasing degree, which keeps every
+        vertex's set of higher-ranked neighbours small.
+    starts : torch.Tensor, optional
+        Vertices to enumerate from; defaults to all.
+    threads : int, optional
+        Worker threads; defaults to the CPU count.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        Cliques as ``(C, size)`` rows sorted by vertex id, and the number
+        found from each start.
+    """
+    lib = _library()
+    edges = edges.long()
+    if rank is None:
+        degree = torch.bincount(edges.flatten(), minlength=num_nodes)
+        rank = torch.empty(num_nodes, dtype=torch.long)
+        rank[torch.argsort(degree, stable=True)] = torch.arange(num_nodes)
+    if starts is None:
+        starts = torch.arange(num_nodes)
+    rank = rank.long().contiguous()
+    starts = starts.long().contiguous()
+    threads = threads or os.cpu_count() or 1
+    offset, adj = _csr(edges, num_nodes)
+    counts = torch.zeros(starts.numel(), dtype=torch.long)
+    total = lib.cliques_count(
+        num_nodes, _ptr(offset), _ptr(adj), _ptr(rank), size,
+        _ptr(starts), starts.numel(), _ptr(counts), threads,
+    )  # fmt: skip
+    found = torch.empty((total, size), dtype=torch.long)
+    positions = (counts.cumsum(0) - counts).contiguous()
+    if total:
+        lib.cliques_list(
+            num_nodes, _ptr(offset), _ptr(adj), _ptr(rank), size,
+            _ptr(starts), starts.numel(), _ptr(positions), _ptr(found),
+            threads,
+        )  # fmt: skip
+    return found.sort(dim=1).values, counts
+
+
+def count_cliques(
+    edges: torch.Tensor, num_nodes: int, size: int, threads: int | None = None
+) -> int:
+    """Count ``size``-cliques without listing them.
+
+    Parameters
+    ----------
+    edges : torch.Tensor
+        Canonical ``(2, m)`` edges.
+    num_nodes : int
+        Number of nodes.
+    size : int
+        Clique size.
+    threads : int, optional
+        Worker threads.
+
+    Returns
+    -------
+    int
+        Number of cliques.
+    """
+    lib = _library()
+    edges = edges.long()
+    degree = torch.bincount(edges.flatten(), minlength=num_nodes)
+    rank = torch.empty(num_nodes, dtype=torch.long)
+    rank[torch.argsort(degree, stable=True)] = torch.arange(num_nodes)
+    starts = torch.arange(num_nodes)
+    offset, adj = _csr(edges, num_nodes)
+    counts = torch.zeros(num_nodes, dtype=torch.long)
+    return int(
+        lib.cliques_count(
+            num_nodes, _ptr(offset), _ptr(adj), _ptr(rank), size,
+            _ptr(starts), num_nodes, _ptr(counts),
+            threads or os.cpu_count() or 1,
+        )
+    )  # fmt: skip
 
 
 def ring_lengths(rings: torch.Tensor) -> torch.Tensor:

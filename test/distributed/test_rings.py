@@ -8,6 +8,8 @@ import torch
 from topobench.distributed.halo import canonical_edges, partition_nodes
 from topobench.distributed.rings import (
     chordless_rings,
+    cliques,
+    count_cliques,
     degree_rank,
     ring_edges,
     ring_keys,
@@ -117,3 +119,23 @@ def test_halo_radius_bound_is_tight():
     missed, _ = worker_rings(edges, num_nodes, part, 0, 8, rank, hops=3)
     assert found.size(0) == 1
     assert missed.size(0) == 0
+
+
+@pytest.mark.parametrize(("seed", "size"), [(0, 3), (1, 4), (2, 4), (3, 5)])
+def test_cliques_match_brute_force(seed, size):
+    num_nodes = 14
+    edges = random_graph(num_nodes, 0.45, seed)
+    adjacent = set(map(tuple, edges.t().tolist()))
+    expected = {
+        subset
+        for subset in itertools.combinations(range(num_nodes), size)
+        if all(pair in adjacent for pair in itertools.combinations(subset, 2))
+    }
+    found, counts = cliques(edges, num_nodes, size, threads=2)
+    rows = [tuple(row) for row in found.tolist()]
+    assert len(rows) == len(set(rows)) == int(counts.sum())
+    assert set(rows) == expected
+    assert count_cliques(edges, num_nodes, size, threads=2) == len(expected)
+    # ownership by lowest id: one owner per clique, found from 1-hop halos
+    by_id, _ = cliques(edges, num_nodes, size, rank=torch.arange(num_nodes))
+    assert {tuple(r) for r in by_id.tolist()} == expected

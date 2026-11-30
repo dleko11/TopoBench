@@ -146,6 +146,12 @@ def main() -> None:
     parser.add_argument("--k", type=int, default=5)
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument(
+        "--cliques",
+        type=int,
+        default=0,
+        help="Count cliques of this size instead of rings (4 = tetrahedra).",
+    )
     args = parser.parse_args()
     if args.selftest:
         selftest()
@@ -155,6 +161,24 @@ def main() -> None:
 
     x, edge_index, _, _ = load_dataset(args.dataset, args.data_dir, 0)
     edges = edge_index[:, edge_index[0] < edge_index[1]]
+    if args.cliques:
+        import time
+
+        sys.path.insert(0, str(HERE.parents[2]))
+        from topobench.distributed.rings import count_cliques
+
+        start = time.perf_counter()
+        total = count_cliques(edges, x.size(0), args.cliques, args.threads)
+        print(
+            json.dumps(
+                {
+                    "dataset": args.dataset,
+                    f"cliques_{args.cliques}": total,
+                    "count_seconds": time.perf_counter() - start,
+                }
+            )
+        )
+        return
     result = count(edges, x.size(0), args.k, args.threads)
     result["dataset"] = args.dataset
     print(json.dumps(result))
