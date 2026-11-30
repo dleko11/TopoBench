@@ -21,6 +21,7 @@ DATA_DIR="${DATA_DIR:-datasets}"
 NPROC="${NPROC:-4}"
 MODELS="${MODELS:-sccnn cwn edhnn}"
 ARMS="${ARMS:-full dist ctnn}"
+TAG="${TAG:-}"  # e.g. TAG=_p1 with ARMS=dist NPROC=1: our code on one GPU
 OUT="${OUT:-logs/distributed/physics_models}"
 PROJECT="${WANDB_PROJECT:-partition-before-lift}"
 ENTITY="${WANDB_ENTITY:-topobench-scalability}"
@@ -43,14 +44,15 @@ log() { echo "$(date +%T) $*" >> "$OUT/progress.out"; }
 ours() {  # arm model seed
     local arm="$1" model="$2" seed="$3" lr wd hidden pd
     read -r lr wd hidden pd <<< "$(hparams "$model")"
-    local name="physics_${model}_${arm}_seed${seed}"
+    local name="physics_${model}_${arm}${TAG}_seed${seed}"
     local common=(
         scripts/distributed/train_scn.py --model "$model" --encoder-first
         --dataset coauthor_physics --data-dir "$DATA_DIR"
         --data-seed "$seed" --seed "$((42 + seed))" --lr "$lr"
         --weight-decay "$wd" --hidden "$hidden" --proj-dropout "$pd"
-        --out "$OUT/$arm" --wandb-project "$PROJECT" --wandb-entity "$ENTITY"
-        --wandb-group "physics-${model}-${arm}" --wandb-name "$name"
+        --out "$OUT/$arm$TAG" --wandb-project "$PROJECT"
+        --wandb-entity "$ENTITY" --wandb-group "physics-${model}-${arm}${TAG}"
+        --wandb-name "$name"
     )
     if [[ "$arm" == "full" ]]; then
         CUDA_VISIBLE_DEVICES=0 "$PY" "${common[@]}" --mode full \
