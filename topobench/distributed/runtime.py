@@ -31,6 +31,7 @@ from topobench.distributed.halo import (
     cell_faces,
     cell_scale,
     encode_simplices,
+    face_keys_needed,
     lift_shard_features,
 )
 from topobench.distributed.scn import (
@@ -320,10 +321,11 @@ def build_local_plan(
     timings["lift_seconds"] = time.perf_counter() - start
 
     start = time.perf_counter()
+    top = len(shard.owned) - 1
     keys = [
-        None  # rings are never faces
-        if domain == "cell" and rank == complex_dim
-        else encode_simplices(cells, num_nodes)
+        encode_simplices(cells, num_nodes)
+        if face_keys_needed(rank, top, domain)
+        else None  # the top rank is never a face
         for rank, cells in enumerate(shard.owned)
     ]
     counts = torch.tensor(
@@ -426,8 +428,9 @@ class DistributedModel:
         Evaluate the input encoders from node features (exact; the lifted
         input features are never built). GraphNorm's statistics become
         all-reduced sums computed once.
-    architecture : {"scn", "cwn"}, optional
-        Which backbone ``model`` carries.
+    architecture : {"scn", "cwn", "sccnn"}, optional
+        Which backbone ``model`` carries. SCCNN uses ``B_3`` (tetrahedra)
+        when the plan has rank 3; no model reads features above rank 2.
     """
 
     def __init__(
@@ -447,7 +450,7 @@ class DistributedModel:
         self.encoder = None
         domain = plan.shard.domain
         if encoder_first:
-            cells = [c.to(device) for c in plan.shard.owned]
+            cells = [plan.shard.owned[rank].to(device) for rank in RANKS]
             self.features = None
             self.encoder = EncoderFirst(
                 model,
@@ -461,7 +464,9 @@ class DistributedModel:
         else:
             self.features = [
                 f.to(device=device, dtype=dtype)
-                for f in lift_shard_features(plan.shard, x_0, num_nodes)
+                for f in lift_shard_features(
+                    plan.shard, x_0, num_nodes, ranks=RANKS
+                )
             ]
             local_counts = [f.size(0) for f in self.features]
         self.operators = (
@@ -490,6 +495,16 @@ class DistributedModel:
             Stage outputs for owned rows; ``logits`` are for core nodes.
         """
         encode = None if self.encoder is None else self.encoder.encode
+        if self.architecture == "sccnn":
+            from topobench.distributed.sccnn import sccnn_forward
+
+            return sccnn_forward(
+                self.model,
+                self.features,
+                self.plan.boundary,
+                self._graph_norm,
+                encode=encode,
+            )
         if self.architecture == "cwn":
             from topobench.distributed.cwn import cwn_forward
 

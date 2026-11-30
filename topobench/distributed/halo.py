@@ -154,6 +154,30 @@ def cell_keys(cells: torch.Tensor, num_nodes: int) -> torch.Tensor:
     return encode_simplices(shifted, num_nodes + 1)
 
 
+def face_keys_needed(rank: int, complex_dim: int, domain: str) -> bool:
+    """Whether cells of a rank are ever faces, i.e. need lookup keys.
+
+    The top rank is never a face, and rings or large cliques (tetrahedra of
+    a big graph) need not fit an int64 key.
+
+    Parameters
+    ----------
+    rank : int
+        Cell rank.
+    complex_dim : int
+        Top rank of the complex.
+    domain : str
+        ``"simplicial"`` or ``"cell"``.
+
+    Returns
+    -------
+    bool
+        ``True`` below the top rank.
+    """
+    del domain
+    return rank < complex_dim
+
+
 def drop_one_faces(cells: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """List the codimension-one faces of each cell.
 
@@ -298,17 +322,17 @@ def _lift_up_to_triangles(
     num_nodes : int
         Number of local nodes.
     complex_dim : int
-        Maximum rank, at most 2.
+        Maximum rank, at most 3 (tetrahedra come from the clique kernel).
 
     Returns
     -------
     list[torch.Tensor]
-        Sorted vertex tuples per rank, in TopoBench's clique-lifting order.
+        Sorted vertex tuples per rank, in lexicographic order.
     """
     simplices = [torch.arange(num_nodes).view(-1, 1)]
     if complex_dim >= 1:
         simplices.append(edges.t().contiguous())
-    if complex_dim == 2:
+    if complex_dim >= 2:
         graph = ig.Graph(n=num_nodes, edges=edges.t().tolist())
         found = graph.list_triangles()
         if found:
@@ -322,6 +346,16 @@ def _lift_up_to_triangles(
         else:
             triangles = torch.empty((0, 3), dtype=torch.long)
         simplices.append(triangles)
+    if complex_dim >= 3:
+        from topobench.distributed.rings import cliques
+
+        found, _ = cliques(edges, num_nodes, 4)
+        if found.numel():
+            keys = found[:, 0]
+            for column in range(1, 4):
+                keys = keys * num_nodes + found[:, column]
+            found = found[torch.argsort(keys)]
+        simplices.append(found)
     return simplices
 
 
@@ -355,7 +389,7 @@ def lift_clique_complex(
 
     start = time.perf_counter()
     local_edges = to_local[induced]
-    if complex_dim <= 2:
+    if complex_dim <= 3:
         simplices = _lift_up_to_triangles(
             local_edges, nodes.numel(), complex_dim
         )
@@ -710,8 +744,8 @@ def build_halo_plan(
         offsets.append(
             torch.cat([torch.zeros(1, dtype=torch.long), counts.cumsum(0)])
         )
-        if domain == "cell" and rank == 2:
-            keys.append(None)  # rings are never faces
+        if not face_keys_needed(rank, complex_dim, domain):
+            keys.append(None)  # the top rank is never a face
             continue
         rank_keys = [
             encode_simplices(shard.owned[rank], num_nodes) for shard in shards
@@ -775,7 +809,10 @@ def build_halo_plan(
 
 
 def lift_input_features(
-    plan: HaloPlan, x_0: torch.Tensor, chunk_size: int = 8192
+    plan: HaloPlan,
+    x_0: torch.Tensor,
+    chunk_size: int = 8192,
+    ranks: tuple[int, ...] | None = None,
 ) -> list[torch.Tensor]:
     """Lift node features to owned cells, worker by worker.
 
@@ -794,19 +831,22 @@ def lift_input_features(
         Node features of the whole graph; each worker reads only its rows.
     chunk_size : int, optional
         Rows processed at a time, to bound temporary memory.
+    ranks : tuple[int, ...], optional
+        Ranks to lift (default: all).
 
     Returns
     -------
     list[torch.Tensor]
-        Owner-major float32 features per rank.
+        Owner-major float32 features per requested rank.
     """
+    ranks = tuple(range(plan.complex_dim + 1)) if ranks is None else ranks
     per_shard = [
-        lift_shard_features(shard, x_0, plan.num_nodes, chunk_size)
+        lift_shard_features(shard, x_0, plan.num_nodes, chunk_size, ranks)
         for shard in plan.shards
     ]  # each shard carries its domain
     return [
-        torch.cat([features[rank] for features in per_shard])
-        for rank in range(plan.complex_dim + 1)
+        torch.cat([features[index] for features in per_shard])
+        for index in range(len(ranks))
     ]
 
 
@@ -815,6 +855,7 @@ def lift_shard_features(
     x_0: torch.Tensor,
     num_nodes: int,
     chunk_size: int = 8192,
+    ranks: tuple[int, ...] | None = None,
 ) -> list[torch.Tensor]:
     """Lift node features to one worker's owned cells (see ``lift_input_features``).
 
@@ -828,11 +869,14 @@ def lift_shard_features(
         Number of graph nodes.
     chunk_size : int, optional
         Rows processed at a time, to bound temporary memory.
+    ranks : tuple[int, ...], optional
+        Ranks to lift (default: all); models that never read a rank's
+        features (tetrahedra in SCCNN) skip it.
 
     Returns
     -------
     list[torch.Tensor]
-        Float32 features of the owned cells, per rank.
+        Float32 features of the owned cells, per requested rank.
     """
     x_0 = x_0.float()
     local = torch.zeros(num_nodes, dtype=torch.bool)
@@ -840,7 +884,9 @@ def lift_shard_features(
     local[shard.halo] = True
     lifted = []
     padded = torch.cat([x_0, x_0.new_zeros((1, x_0.size(1)))])
-    for rank, cells in enumerate(shard.owned):
+    wanted = range(len(shard.owned)) if ranks is None else ranks
+    for rank in wanted:
+        cells = shard.owned[rank]
         if not bool(local[cells[cells >= 0]].all()):
             raise RuntimeError(
                 f"Worker {shard.worker} needs features outside its halo."
