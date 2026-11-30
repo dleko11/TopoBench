@@ -116,7 +116,9 @@ class EncoderFirst:
         self.x_0 = x_0.to(dtype)
         self.cells = cells
         self.dtype = dtype
-        self.scales = scales or [math.factorial(rank) for rank in RANKS]
+        self.scales = scales or [
+            math.factorial(rank) for rank in range(len(cells))
+        ]
         # Padded rings read a zero row appended after the last node.
         self.padded = [bool((c < 0).any()) for c in cells]
         self.index = [
@@ -126,7 +128,7 @@ class EncoderFirst:
         reduce = reduce or (lambda t: t)
         self.moments = [
             self._moments(rank, cells[rank], reduce, chunk_size)
-            for rank in RANKS
+            for rank in range(len(cells))
         ]
 
     def _moments(self, rank, cells, reduce, chunk_size):

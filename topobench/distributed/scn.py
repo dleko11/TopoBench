@@ -100,8 +100,35 @@ class SCNNodeClassifier(torch.nn.Module):
         return self.readout(model_out=model_out, batch=batch)
 
 
+def batch_vectors(batch: Data, ranks=RANKS) -> Data:
+    """Add single-graph ``batch_i`` vectors sized from features or incidences.
+
+    Parameters
+    ----------
+    batch : Data
+        Lifted batch, with or without lifted ``x_i`` (encoder-first).
+    ranks : iterable of int, optional
+        Ranks to add.
+
+    Returns
+    -------
+    Data
+        The same batch, modified in place.
+    """
+    for rank in ranks:
+        if f"x_{rank}" in batch:
+            count = batch[f"x_{rank}"].size(0)
+        else:
+            count = batch[f"incidence_{rank}"].size(1)
+        batch[f"batch_{rank}"] = torch.zeros(count, dtype=torch.long)
+    return batch
+
+
 def build_reference_batch(
-    x_0: torch.Tensor, edge_index: torch.Tensor, y: torch.Tensor
+    x_0: torch.Tensor,
+    edge_index: torch.Tensor,
+    y: torch.Tensor,
+    feature_lifting: str | None = "ProjectionSum",
 ) -> Data:
     """Lift the whole graph with TopoBench's ``clique_selective`` transform.
 
@@ -113,6 +140,9 @@ def build_reference_batch(
         Undirected edge index.
     y : torch.Tensor
         Node labels.
+    feature_lifting : str or None, optional
+        ``"ProjectionSum"``, or ``None`` to keep node features only (for an
+        encoder-first model).
 
     Returns
     -------
@@ -122,15 +152,13 @@ def build_reference_batch(
     lifting = SimplicialCliqueLiftingSelective(
         complex_dim=2,
         signed=False,
-        feature_lifting="ProjectionSum",
+        feature_lifting=feature_lifting,
         neighborhoods=["incidence-1", "incidence-2"],
     )
     batch = lifting(Data(x=x_0, edge_index=edge_index, y=y))
-    for rank in RANKS:
-        batch[f"batch_{rank}"] = torch.zeros(
-            batch[f"x_{rank}"].size(0), dtype=torch.long
-        )
-    return batch
+    if "x_0" not in batch:
+        batch["x_0"] = x_0
+    return batch_vectors(batch)
 
 
 def cast_batch(batch: Data, dtype: torch.dtype) -> Data:
@@ -149,7 +177,8 @@ def cast_batch(batch: Data, dtype: torch.dtype) -> Data:
         The same batch, modified in place.
     """
     for rank in RANKS:
-        batch[f"x_{rank}"] = batch[f"x_{rank}"].to(dtype)
+        if f"x_{rank}" in batch:
+            batch[f"x_{rank}"] = batch[f"x_{rank}"].to(dtype)
     for rank in (1, 2):
         batch[f"incidence_{rank}"] = batch[f"incidence_{rank}"].to(dtype)
     return batch
@@ -390,12 +419,12 @@ def wrap_and_read_out(model, x, encoded, boundary, stages) -> dict:
         ``stages`` with backbone, readout and logits entries.
     """
     wrapper = model.backbone
+    ranks = list(wrapper.dimensions)
+    x = list(x)
     if wrapper.residual_connections:
-        x = [
-            getattr(wrapper, f"ln_{rank}")(x[rank] + encoded[rank])
-            for rank in RANKS
-        ]
-    for rank in RANKS:
+        for rank in ranks:
+            x[rank] = getattr(wrapper, f"ln_{rank}")(x[rank] + encoded[rank])
+    for rank in ranks:
         stages[f"backbone/x_{rank}"] = x[rank]
 
     readout = model.readout
@@ -408,7 +437,8 @@ def wrap_and_read_out(model, x, encoded, boundary, stages) -> dict:
         x[rank - 1] = getattr(readout, f"projector_{rank}")(
             torch.cat([aggregated, x[rank - 1]], dim=1)
         )
-    stages["readout/x_1"] = x[1]
+    if len(ranks) > 1:
+        stages["readout/x_1"] = x[1]
     stages["readout/x_0"] = x[0]
     stages["logits"] = readout.linear(x[0])
     return stages

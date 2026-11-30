@@ -288,6 +288,54 @@ def count_cliques(
     )  # fmt: skip
 
 
+def owned_counts(
+    edges: torch.Tensor,
+    num_nodes: int,
+    kind: str,
+    size: int,
+    threads: int | None = None,
+) -> torch.Tensor:
+    """Cells each vertex owns, counted without listing them.
+
+    Owners follow the halo plans: a ring's lowest degree-ranked vertex
+    (``degree_rank``), a clique's lowest vertex id.
+
+    Parameters
+    ----------
+    edges : torch.Tensor
+        Canonical ``(2, m)`` edges.
+    num_nodes : int
+        Number of nodes.
+    kind : {"rings", "cliques"}
+        Rings of length ``3..size`` or ``size``-cliques.
+    size : int
+        Longest ring, or clique size.
+    threads : int, optional
+        Worker threads.
+
+    Returns
+    -------
+    torch.Tensor
+        Owned cells per vertex.
+    """
+    lib = _library()
+    edges = edges.long()
+    offset, adj = _csr(edges, num_nodes)
+    starts = torch.arange(num_nodes)
+    counts = torch.zeros(num_nodes, dtype=torch.long)
+    if kind == "rings":
+        rank, function = degree_rank(edges, num_nodes), lib.rings_count
+    elif kind == "cliques":
+        rank, function = torch.arange(num_nodes), lib.cliques_count
+    else:
+        raise ValueError(f"Unknown cell kind {kind!r}.")
+    function(
+        num_nodes, _ptr(offset), _ptr(adj), _ptr(rank.contiguous()), size,
+        _ptr(starts), num_nodes, _ptr(counts), threads or os.cpu_count() or 1,
+    )  # fmt: skip
+    return counts
+
+
 def ring_lengths(rings: torch.Tensor) -> torch.Tensor:
     """Number of vertices of each padded ring.
 

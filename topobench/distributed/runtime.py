@@ -28,11 +28,11 @@ from topobench.distributed.encoder_first import EncoderFirst
 from topobench.distributed.halo import (
     WorkerShard,
     build_shard,
-    cell_faces,
     cell_scale,
     encode_simplices,
     face_keys_needed,
     lift_shard_features,
+    shard_faces,
 )
 from topobench.distributed.scn import (
     RANKS,
@@ -163,6 +163,45 @@ class TorchDistBoundaryOperator:
         buffer = torch.cat([x, self._pull(x)])
         return torch.sparse.mm(self.matrix_t, buffer)
 
+    def gather(self, x: torch.Tensor) -> torch.Tensor:
+        """Owned face rows followed by the pulled ghost face rows.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Owned face signal.
+
+        Returns
+        -------
+        torch.Tensor
+            Rows indexed like the local matrix's rows.
+        """
+        return torch.cat([x, self._pull(x)])
+
+    def push(self, partial: torch.Tensor) -> torch.Tensor:
+        """Add partial sums on ghost face rows into their owners' rows.
+
+        Parameters
+        ----------
+        partial : torch.Tensor
+            Values on the local row space (owned faces, then ghosts).
+
+        Returns
+        -------
+        torch.Tensor
+            Owned face rows, including the sums other processes pushed.
+        """
+        owned = partial[: self.num_owned_faces]
+        outgoing = partial[self.num_owned_faces :].contiguous()
+        incoming = partial.new_empty((sum(self.send_counts), partial.size(1)))
+        self.traffic.record(
+            f"{self.name}.fold", outgoing.numel() * outgoing.element_size()
+        )
+        received = dist_fn.all_to_all_single(
+            incoming, outgoing, self.send_counts, self.recv_counts
+        )
+        return owned.index_add(0, self.send_index, received)
+
     def fold(
         self, y: torch.Tensor, matrix: torch.Tensor | None = None
     ) -> torch.Tensor:
@@ -180,17 +219,9 @@ class TorchDistBoundaryOperator:
         torch.Tensor
             Owned face signal.
         """
-        partial = torch.sparse.mm(self.matrix if matrix is None else matrix, y)
-        owned = partial[: self.num_owned_faces]
-        outgoing = partial[self.num_owned_faces :].contiguous()
-        incoming = y.new_empty((sum(self.send_counts), y.size(1)))
-        self.traffic.record(
-            f"{self.name}.fold", outgoing.numel() * outgoing.element_size()
+        return self.push(
+            torch.sparse.mm(self.matrix if matrix is None else matrix, y)
         )
-        received = dist_fn.all_to_all_single(
-            incoming, outgoing, self.send_counts, self.recv_counts
-        )
-        return owned.index_add(0, self.send_index, received)
 
     def up(self, x: torch.Tensor) -> torch.Tensor:
         r"""Apply :math:`BB^\top` to an owned face signal.
@@ -335,7 +366,7 @@ def build_local_plan(
     traffic = TrafficLog()
     boundary = {}
     for rank in range(1, complex_dim + 1):
-        faces, columns = cell_faces(shard.owned[rank], rank, domain)
+        faces, columns = shard_faces(shard, rank)
         owners = part[faces[:, 0]]
         face_keys = encode_simplices(faces, num_nodes)
         is_ghost = owners != me
@@ -428,9 +459,10 @@ class DistributedModel:
         Evaluate the input encoders from node features (exact; the lifted
         input features are never built). GraphNorm's statistics become
         all-reduced sums computed once.
-    architecture : {"scn", "cwn", "sccnn"}, optional
+    architecture : {"scn", "cwn", "sccnn", "edhnn"}, optional
         Which backbone ``model`` carries. SCCNN uses ``B_3`` (tetrahedra)
-        when the plan has rank 3; no model reads features above rank 2.
+        when the plan has rank 3; no model reads features above rank 2, and
+        EDHNN reads node features only.
     """
 
     def __init__(
@@ -449,8 +481,9 @@ class DistributedModel:
         self.architecture = architecture
         self.encoder = None
         domain = plan.shard.domain
+        ranks = (0,) if architecture == "edhnn" else RANKS
         if encoder_first:
-            cells = [plan.shard.owned[rank].to(device) for rank in RANKS]
+            cells = [plan.shard.owned[rank].to(device) for rank in ranks]
             self.features = None
             self.encoder = EncoderFirst(
                 model,
@@ -458,14 +491,14 @@ class DistributedModel:
                 cells,
                 dtype,
                 reduce=_sum_across,
-                scales=[cell_scale(rank, domain) for rank in RANKS],
+                scales=[cell_scale(rank, domain) for rank in ranks],
             )
             local_counts = [c.size(0) for c in cells]
         else:
             self.features = [
                 f.to(device=device, dtype=dtype)
                 for f in lift_shard_features(
-                    plan.shard, x_0, num_nodes, ranks=RANKS
+                    plan.shard, x_0, num_nodes, ranks=ranks
                 )
             ]
             local_counts = [f.size(0) for f in self.features]
@@ -495,6 +528,16 @@ class DistributedModel:
             Stage outputs for owned rows; ``logits`` are for core nodes.
         """
         encode = None if self.encoder is None else self.encoder.encode
+        if self.architecture == "edhnn":
+            from topobench.distributed.edhnn import edhnn_forward
+
+            return edhnn_forward(
+                self.model,
+                self.features,
+                self.plan.boundary[1],
+                self._graph_norm,
+                encode=encode,
+            )
         if self.architecture == "sccnn":
             from topobench.distributed.sccnn import sccnn_forward
 

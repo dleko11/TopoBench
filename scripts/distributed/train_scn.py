@@ -1,4 +1,9 @@
-"""Train SCN full-graph or halo-distributed under the paper's full-graph protocol.
+"""Train SCN, SCCNN or CWN full-graph or halo-distributed (exact).
+
+``--model`` selects the domain: SCN on the clique 2-complex, SCCNN
+(``sccnn_custom``) on the clique complex up to ``--complex-dim`` (3 adds
+tetrahedra), CWN on the ring complex (chordless cycles up to
+``--ring-length``).
 
 Both modes share the model, initial weights, split, optimizer, schedule and
 early stopping; they differ only in how the forward pass is computed.
@@ -42,6 +47,16 @@ from torchmetrics.functional.classification import (
 )
 
 from topobench.data.utils.split_utils import random_splitting
+from topobench.distributed.cwn import (
+    CWNNodeClassifier,
+    build_ring_reference_batch,
+    cast_ring_batch,
+)
+from topobench.distributed.edhnn import (
+    EDHNNNodeClassifier,
+    build_hypergraph_reference_batch,
+    cast_hypergraph_batch,
+)
 from topobench.distributed.encoder_first import EncoderFirstSCN
 from topobench.distributed.halo import (
     build_halo_plan,
@@ -49,11 +64,17 @@ from topobench.distributed.halo import (
     partition_nodes,
     vertex_weights,
 )
+from topobench.distributed.rings import owned_counts
 from topobench.distributed.runtime import (
-    DistributedSCN,
+    DistributedModel,
     all_reduce_gradients,
     build_local_plan,
     gather_rows,
+)
+from topobench.distributed.sccnn import (
+    SCCNNNodeClassifier,
+    build_clique_reference_batch,
+    cast_clique_batch,
 )
 from topobench.distributed.scn import (
     SCNNodeClassifier,
@@ -61,6 +82,14 @@ from topobench.distributed.scn import (
     cast_batch,
 )
 from topobench.distributed.stream import StreamedSCN
+
+# Domain and depth of each model (TopoBench config defaults).
+MODELS = {
+    "scn": dict(domain="simplicial", complex_dim=2, n_layers=1),
+    "sccnn": dict(domain="simplicial", complex_dim=3, n_layers=1),
+    "cwn": dict(domain="cell", complex_dim=2, n_layers=4),
+    "edhnn": dict(domain="hypergraph", complex_dim=1, n_layers=1),
+}
 
 # Full-graph SCN hyperparameters selected in the paper (Table: optuna_hparams).
 DATASETS = {
@@ -110,8 +139,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-dir", default="datasets")
     parser.add_argument("--data-seed", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--n-layers", type=int, default=1)
+    parser.add_argument("--model", choices=sorted(MODELS), default="scn")
+    parser.add_argument(
+        "--complex-dim",
+        type=int,
+        default=None,
+        help="Clique complex dimension (SCCNN default 3, SCN fixed at 2).",
+    )
+    parser.add_argument(
+        "--ring-length", type=int, default=4, help="Longest ring (CWN)."
+    )
+    parser.add_argument(
+        "--n-layers", type=int, default=None, help="Default: the model's."
+    )
     parser.add_argument("--proj-dropout", type=float, default=0.3)
+    parser.add_argument(
+        "--dropout",
+        type=float,
+        default=0.5,
+        help="Backbone dropout (EDHNN only; TopoBench default 0.5).",
+    )
     parser.add_argument("--max-epochs", type=int, default=300)
     parser.add_argument(
         "--lr", type=float, default=None, help="Override the dataset's lr."
@@ -153,6 +200,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--check-steps", type=int, default=20)
     parser.add_argument(
+        "--check-sync",
+        action="store_true",
+        help="In --mode check, reset the distributed model to the full-graph "
+        "model's parameters after every step, so per-step gaps measure the "
+        "computation rather than diverging optimizer trajectories.",
+    )
+    parser.add_argument(
         "--encoder-first",
         action="store_true",
         help="Encode inputs from node features in --mode dist/check.",
@@ -164,7 +218,13 @@ def parse_args() -> argparse.Namespace:
         help="Parts on one GPU in --mode stream or first (1 = whole graph).",
     )
     parser.add_argument("--out", default="logs/distributed/train")
-    return parser.parse_args()
+    args = parser.parse_args()
+    spec = MODELS[args.model]
+    if args.n_layers is None:
+        args.n_layers = spec["n_layers"]
+    if args.complex_dim is None or args.model != "sccnn":
+        args.complex_dim = spec["complex_dim"]
+    return args
 
 
 def load_dataset(name: str, data_dir: str, feature_dim: int):
@@ -258,13 +318,22 @@ def build_model(
         Model in the requested dtype.
     """
     torch.manual_seed(args.seed)
-    model = SCNNodeClassifier(
-        in_channels,
-        args.hidden or DATASETS[args.dataset]["hidden"],
-        num_classes,
-        args.n_layers,
-    )
-    for module in model.modules():
+    hidden = args.hidden or DATASETS[args.dataset]["hidden"]
+    if args.model == "edhnn":
+        model = EDHNNNodeClassifier(
+            in_channels, hidden, num_classes, args.n_layers, args.dropout
+        )
+    else:
+        classes = {
+            "scn": SCNNodeClassifier,
+            "sccnn": SCCNNNodeClassifier,
+            "cwn": CWNNodeClassifier,
+        }
+        model = classes[args.model](
+            in_channels, hidden, num_classes, args.n_layers
+        )
+    model.feature_encoder.encoder_first = bool(args.encoder_first)
+    for module in model.feature_encoder.modules():  # projection dropout only
         if isinstance(module, torch.nn.Dropout):
             module.p = args.proj_dropout
     return model.to(dtype)
@@ -297,20 +366,57 @@ def metric_value(name: str, logits, labels, num_classes: int) -> float:
     )
 
 
-class FullGraph:
-    """Full-graph forward: TopoBench's lifting and the real SCN modules."""
+def reference_batch(args, x, edge_index, labels, dtype):
+    """Lift the whole graph with the model's TopoBench lifting.
 
-    def __init__(self, model, x, edge_index, labels, code, device, dtype):
+    With ``--encoder-first`` no input features are lifted
+    (``feature_lifting=None``), exactly as the TopoBench pipeline runs with
+    ``encoder_first=true``.
+
+    Returns
+    -------
+    Data
+        Lifted batch cast to ``dtype``.
+    """
+    lift = None if args.encoder_first else "ProjectionSum"
+    if args.model == "edhnn":  # hyperedge features are never read
+        batch = build_hypergraph_reference_batch(x, edge_index, labels)
+        return cast_hypergraph_batch(batch, dtype)
+    if args.model == "cwn":
+        batch = build_ring_reference_batch(
+            x, edge_index, labels, args.ring_length, feature_lifting=lift
+        )
+        return cast_ring_batch(batch, dtype)
+    if args.model == "sccnn":
+        batch = build_clique_reference_batch(
+            x, edge_index, labels, args.complex_dim, feature_lifting=lift
+        )
+        return cast_clique_batch(batch, dtype)
+    batch = build_reference_batch(x, edge_index, labels, feature_lifting=lift)
+    return cast_batch(batch, dtype)
+
+
+class FullGraph:
+    """Full-graph forward: TopoBench's lifting and the real model modules."""
+
+    def __init__(
+        self, model, x, edge_index, labels, code, device, dtype, args
+    ):
         start = time.perf_counter()
-        self.batch = cast_batch(
-            build_reference_batch(x, edge_index, labels), dtype
-        ).to(device)
+        self.batch = reference_batch(args, x, edge_index, labels, dtype).to(
+            device
+        )
+        self.batch["x_0"] = self.batch["x_0"].to(dtype)
         self.lift_seconds = time.perf_counter() - start
         self.timings = {"lift_seconds": self.lift_seconds}
         self.model = model
         self.labels = labels.to(device)
         self.code = code.to(device)
-        self.counts = [int(self.batch[f"x_{r}"].size(0)) for r in range(3)]
+        self.counts = [
+            int(self.batch[f"batch_{r}"].size(0))
+            for r in range(3)
+            if f"batch_{r}" in self.batch
+        ]
 
     def __call__(self):
         # Shallow copy: the encoder swaps in new tensors, the inputs stay intact
@@ -332,12 +438,24 @@ class Distributed:
         device,
         dtype,
         encoder_first=False,
+        args=None,
     ):
         num_nodes = x.size(0)
         edges = canonical_edges(edge_index, num_nodes)
-        self.plan = build_local_plan(edges, part, num_nodes, device, dtype)
+        architecture = "scn" if args is None else args.model
+        spec = MODELS[architecture]
+        self.plan = build_local_plan(
+            edges,
+            part,
+            num_nodes,
+            device,
+            dtype,
+            complex_dim=2 if args is None else args.complex_dim,
+            domain=spec["domain"],
+            max_length=4 if args is None else args.ring_length,
+        )
         start = time.perf_counter()
-        self.forward = DistributedSCN(
+        self.forward = DistributedModel(
             model,
             self.plan,
             x,
@@ -345,6 +463,7 @@ class Distributed:
             device,
             dtype,
             encoder_first=encoder_first,
+            architecture=architecture,
         )
         key = (
             "encoder_setup_seconds"
@@ -638,6 +757,7 @@ def run_check(
     """
     dtype = torch.float64
     args.proj_dropout = 0.0
+    args.dropout = 0.0
     # Both arms lift features in float32 (as ProjectionSum does) but sum in a
     # different order. On a 1/256 grid those sums are exact in any order, so
     # the check isolates the distributed computation from input rounding.
@@ -654,32 +774,30 @@ def run_check(
         device,
         dtype,
         encoder_first=args.encoder_first,
+        args=args,
     )
+    spec = DATASETS[args.dataset]
+    multilabel = bool(spec.get("multilabel"))
+    lr = spec["lr"] if args.lr is None else args.lr
     reference = None
     if me == 0:
         full_model = build_model(args, x.size(1), num_classes, dtype).to(
             device
         )
         reference = FullGraph(
-            full_model, x, edge_index, labels, code, device, dtype
+            full_model, x, edge_index, labels, code, device, dtype, args
         )
-        full_opt = torch.optim.Adam(
-            full_model.parameters(), lr=DATASETS[args.dataset]["lr"]
-        )
+        full_opt = torch.optim.Adam(full_model.parameters(), lr=lr)
         full_train = reference.code == 0
-    optimizer = torch.optim.Adam(
-        model.parameters(), lr=DATASETS[args.dataset]["lr"]
-    )
+        full_count = int(full_train.sum())
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     train_mask = runner.code == 0
     train_count = reduce_sum(train_mask.sum(), True).item()
     result = {"steps": []}
     for step in range(args.check_steps):
         logits = runner()["logits"]
-        loss = (
-            F.cross_entropy(
-                logits[train_mask], runner.labels[train_mask], reduction="sum"
-            )
-            / train_count
+        loss = supervised_loss(
+            logits, runner.labels, train_mask, train_count, multilabel
         )
         optimizer.zero_grad()
         loss.backward()
@@ -691,8 +809,12 @@ def run_check(
         dist_loss = reduce_sum(loss.detach(), True).item()
         if me == 0:
             full_logits = reference()["logits"]
-            full_loss = F.cross_entropy(
-                full_logits[full_train], reference.labels[full_train]
+            full_loss = supervised_loss(
+                full_logits,
+                reference.labels,
+                full_train,
+                full_count,
+                multilabel,
             )
             full_opt.zero_grad()
             full_loss.backward()
@@ -700,6 +822,7 @@ def run_check(
                 "step": step,
                 "loss_full": full_loss.item(),
                 "loss_dist": dist_loss,
+                "max_abs_logit": float(full_logits.detach().abs().max()),
                 "max_logit_diff": float(
                     (full_logits.detach()[nodes] - node_logits).abs().max()
                 ),
@@ -716,6 +839,17 @@ def run_check(
             print(row, flush=True)
             full_opt.step()
         optimizer.step()
+        if args.check_sync:
+            with torch.no_grad():
+                pairs = zip(
+                    model.parameters(),
+                    full_model.parameters() if me == 0 else model.parameters(),
+                    strict=True,
+                )
+                for mine, theirs in pairs:
+                    if me == 0:
+                        mine.copy_(theirs)
+                    dist.broadcast(mine, src=0)
     return result
 
 
@@ -742,7 +876,32 @@ def training_subgraph(x, edge_index, labels, code):
     )
 
 
-def shared_partition(edge_index, num_nodes, world, weight, me, device):
+def partition_weights(args, edge_index, num_nodes):
+    """Cell-weighted METIS vertex weights for the model's complex.
+
+    Nodes, edges and triangles are split over their vertices; rings (CWN) and
+    tetrahedra (SCCNN, dimension 3) count fully at their owner.
+
+    Returns
+    -------
+    torch.Tensor or None
+        Integer weights, or ``None`` for unweighted METIS.
+    """
+    if args.node_weight == "none":
+        return None
+    owned = None
+    if args.model == "cwn" or (
+        args.model == "sccnn" and args.complex_dim >= 3
+    ):
+        edges = canonical_edges(edge_index, num_nodes)
+        if args.model == "cwn":
+            owned = owned_counts(edges, num_nodes, "rings", args.ring_length)
+        else:
+            owned = owned_counts(edges, num_nodes, "cliques", 4)
+    return vertex_weights(edge_index, num_nodes, "cells", owned_top=owned)
+
+
+def shared_partition(edge_index, num_nodes, world, args, me, device):
     """Partition on rank 0 with cell-weighted METIS and broadcast it.
 
     Returns
@@ -752,11 +911,7 @@ def shared_partition(edge_index, num_nodes, world, weight, me, device):
     """
     part = torch.empty(num_nodes, dtype=torch.long, device=device)
     if me == 0:
-        weights = (
-            None
-            if weight == "none"
-            else vertex_weights(edge_index, num_nodes, "cells")
-        )
+        weights = partition_weights(args, edge_index, num_nodes)
         part.copy_(
             partition_nodes(
                 edge_index, num_nodes, world, "metis", node_weight=weights
@@ -786,8 +941,11 @@ def make_runner(args, model, graph, part, device, dtype, distributed):
             device,
             dtype,
             encoder_first=args.encoder_first,
+            args=args,
         )
     if args.mode in ("stream", "first"):
+        if args.model != "scn":
+            raise NotImplementedError("stream/first modes are SCN-only.")
         return OneGPU(
             model,
             x,
@@ -800,7 +958,18 @@ def make_runner(args, model, graph, part, device, dtype, distributed):
             dtype,
             kind=args.mode,
         )
-    return FullGraph(model, x, edge_index, labels, code, device, dtype)
+    return FullGraph(model, x, edge_index, labels, code, device, dtype, args)
+
+
+def model_tag(args) -> str:
+    """Model suffix for output names (empty for SCN, the original model).
+
+    Returns
+    -------
+    str
+        ``""`` or ``"_<model>"``.
+    """
+    return "" if args.model == "scn" else f"_{args.model}"
 
 
 def main() -> None:
@@ -872,7 +1041,7 @@ def main() -> None:
         start = time.perf_counter()
         for key, (gx, gedges, _, _) in graphs.items():
             parts[key] = shared_partition(
-                gedges, gx.size(0), world, args.node_weight, me, device
+                gedges, gx.size(0), world, args, me, device
             )
         partition_seconds = time.perf_counter() - start
     part = parts.get("eval")
@@ -947,7 +1116,7 @@ def main() -> None:
             out = Path(args.out)
             out.mkdir(parents=True, exist_ok=True)
             label = args.parts if args.mode in ("stream", "first") else world
-            name = f"{args.dataset}_{args.mode}_P{label}_seed{args.data_seed}_{args.dtype}.json"
+            name = f"{args.dataset}{model_tag(args)}_{args.mode}_P{label}_seed{args.data_seed}_{args.dtype}.json"
             (out / name).write_text(json.dumps(report, indent=1))
             print(f"OOM during {phase}; wrote {out / name}", flush=True)
             return
@@ -994,7 +1163,7 @@ def main() -> None:
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
         parts = args.parts if args.mode in ("stream", "first") else world
-        name = f"{args.dataset}_{args.mode}_P{parts}_seed{args.data_seed}_{args.dtype}.json"
+        name = f"{args.dataset}{model_tag(args)}_{args.mode}_P{parts}_seed{args.data_seed}_{args.dtype}.json"
         (out / name).write_text(json.dumps(report, indent=1))
         best = report.get("best")
         print(

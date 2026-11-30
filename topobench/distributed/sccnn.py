@@ -24,7 +24,12 @@ from topobench.distributed.operators import (
     DistributedBoundaryOperator,
     distributed_graph_norm,
 )
-from topobench.distributed.scn import RANKS, encode_inputs, wrap_and_read_out
+from topobench.distributed.scn import (
+    RANKS,
+    batch_vectors,
+    encode_inputs,
+    wrap_and_read_out,
+)
 from topobench.nn.backbones.simplicial.incidence_operators import (
     zero_operator,
 )
@@ -121,6 +126,7 @@ def build_clique_reference_batch(
     edge_index: torch.Tensor,
     y: torch.Tensor,
     complex_dim: int = 3,
+    feature_lifting: str | None = "ProjectionSum",
 ) -> Data:
     """Lift the whole graph with TopoBench's ``clique_selective`` transform.
 
@@ -134,6 +140,8 @@ def build_clique_reference_batch(
         Node labels.
     complex_dim : int, optional
         Top simplex rank (3 adds tetrahedra, which SCCNN reads via ``B_3``).
+    feature_lifting : str or None, optional
+        ``"ProjectionSum"``, or ``None`` for node features only.
 
     Returns
     -------
@@ -143,15 +151,13 @@ def build_clique_reference_batch(
     lifting = SimplicialCliqueLiftingSelective(
         complex_dim=complex_dim,
         signed=False,
-        feature_lifting="ProjectionSum",
+        feature_lifting=feature_lifting,
         neighborhoods=[f"incidence-{r}" for r in range(1, complex_dim + 1)],
     )
     batch = lifting(Data(x=x_0, edge_index=edge_index, y=y))
-    for rank in RANKS:
-        batch[f"batch_{rank}"] = torch.zeros(
-            batch[f"x_{rank}"].size(0), dtype=torch.long
-        )
-    return batch
+    if "x_0" not in batch:
+        batch["x_0"] = x_0
+    return batch_vectors(batch)
 
 
 def cast_clique_batch(batch: Data, dtype: torch.dtype) -> Data:
@@ -170,7 +176,8 @@ def cast_clique_batch(batch: Data, dtype: torch.dtype) -> Data:
         The same batch, modified in place.
     """
     for rank in RANKS:
-        batch[f"x_{rank}"] = batch[f"x_{rank}"].to(dtype)
+        if f"x_{rank}" in batch:
+            batch[f"x_{rank}"] = batch[f"x_{rank}"].to(dtype)
     rank = 1
     while f"incidence_{rank}" in batch:
         batch[f"incidence_{rank}"] = batch[f"incidence_{rank}"].to(dtype)

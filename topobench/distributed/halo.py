@@ -202,7 +202,10 @@ def drop_one_faces(cells: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def vertex_weights(
-    edge_index: torch.Tensor, num_nodes: int, scheme: str = "cells"
+    edge_index: torch.Tensor,
+    num_nodes: int,
+    scheme: str = "cells",
+    owned_top: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Estimate per-node lifted work, to balance METIS by cells, not nodes.
 
@@ -219,6 +222,9 @@ def vertex_weights(
         ``"triangles"``: ``1 + t(v)``. ``"cells"``: every node, edge and
         triangle split evenly over its vertices, times 6 to stay integral:
         ``6 + 3 deg(v) + 2 t(v)``.
+    owned_top : torch.Tensor, optional
+        Further cells owned by each vertex (tetrahedra, or rings of a ring
+        complex); each adds 6, the weight of a whole cell.
 
     Returns
     -------
@@ -235,7 +241,10 @@ def vertex_weights(
     if scheme == "triangles":
         return 1 + triangles
     if scheme == "cells":
-        return 6 + 3 * degree + 2 * triangles
+        weights = 6 + 3 * degree + 2 * triangles
+        if owned_top is not None:
+            weights = weights + 6 * owned_top.long()
+        return weights
     raise ValueError(f"Unknown weight scheme {scheme!r}.")
 
 
@@ -428,7 +437,11 @@ class WorkerShard:
     lift_seconds : float
         Wall time of the local lifting.
     domain : str
-        ``"simplicial"`` (clique complex) or ``"cell"`` (ring complex).
+        ``"simplicial"`` (clique complex), ``"cell"`` (ring complex) or
+        ``"hypergraph"`` (one hyperedge per node: its closed neighbourhood).
+    faces : dict, optional
+        Precomputed ``(faces, columns)`` per rank, for domains whose cells
+        do not list their faces (hyperedges of the hypergraph domain).
     """
 
     worker: int
@@ -438,6 +451,27 @@ class WorkerShard:
     lifted_counts: list[int]
     lift_seconds: float
     domain: str = "simplicial"
+    faces: dict | None = None
+
+
+def shard_faces(shard: WorkerShard, rank: int):
+    """Faces of a shard's owned rank-``rank`` cells and their columns.
+
+    Parameters
+    ----------
+    shard : WorkerShard
+        The worker's owned cells.
+    rank : int
+        Coface rank.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor]
+        Faces as sorted vertex tuples and the local column of each.
+    """
+    if shard.faces is not None and rank in shard.faces:
+        return shard.faces[rank]
+    return cell_faces(shard.owned[rank], rank, shard.domain)
 
 
 def build_shard(
@@ -477,6 +511,8 @@ def build_shard(
     """
     if domain == "cell":
         return _build_ring_shard(worker, edges, part, max_length, rank)
+    if domain == "hypergraph":
+        return _build_hypergraph_shard(worker, edges, part)
     in_core = part == worker
     src, dst = edges
     touches_core = in_core[src] | in_core[dst]
@@ -506,6 +542,40 @@ def build_shard(
         owned=owned,
         lifted_counts=[cells.size(0) for cells in simplices],
         lift_seconds=seconds,
+    )
+
+
+def _build_hypergraph_shard(worker, edges, part):
+    """One-hop neighbourhood hypergraph shard (``khop_large_scale``, k=1).
+
+    Hyperedge ``c`` is node ``c``'s closed neighbourhood and is owned with
+    ``c``; its members are ``c`` and the neighbours, all within the one-hop
+    halo. Owned hyperedges are stored by centre id; their memberships are
+    precomputed as the rank-1 faces.
+    """
+    num_nodes = part.numel()
+    in_core = part == worker
+    core = in_core.nonzero().flatten()
+    src, dst = edges
+    touches = in_core[src] | in_core[dst]
+    local = in_core.clone()
+    local[src[touches]] = True
+    local[dst[touches]] = True
+    halo = (local & ~in_core).nonzero().flatten()
+    column = torch.full((num_nodes,), -1, dtype=torch.long)
+    column[core] = torch.arange(core.numel())
+    from_src, from_dst = in_core[src], in_core[dst]
+    members = torch.cat([core, dst[from_src], src[from_dst]])
+    centres = torch.cat([core, src[from_src], dst[from_dst]])
+    return WorkerShard(
+        worker=worker,
+        core=core,
+        halo=halo,
+        owned=[core.view(-1, 1), core.view(-1, 1)],
+        lifted_counts=[int(local.sum()), core.numel()],
+        lift_seconds=0.0,
+        domain="hypergraph",
+        faces={1: (members.view(-1, 1), column[centres])},
     )
 
 
@@ -730,6 +800,8 @@ def build_halo_plan(
 
         complex_dim = 2
         rank_order = degree_rank(edges, num_nodes)
+    elif domain == "hypergraph":
+        complex_dim = 1
     shards = [
         build_shard(
             worker, edges, part, complex_dim, domain, max_length, rank_order
@@ -764,7 +836,7 @@ def build_halo_plan(
         face_offsets = offsets[rank - 1]
         for worker, shard in enumerate(shards):
             cofaces = shard.owned[rank]
-            faces, columns = cell_faces(cofaces, rank, domain)
+            faces, columns = shard_faces(shard, rank)
             index, owners = _resolve_at_owners(
                 faces, part, keys[rank - 1], face_offsets, num_nodes
             )
@@ -886,6 +958,8 @@ def lift_shard_features(
     padded = torch.cat([x_0, x_0.new_zeros((1, x_0.size(1)))])
     wanted = range(len(shard.owned)) if ranks is None else ranks
     for rank in wanted:
+        if shard.domain == "hypergraph" and rank > 0:
+            raise NotImplementedError("Hyperedge features are not lifted.")
         cells = shard.owned[rank]
         if not bool(local[cells[cells >= 0]].all()):
             raise RuntimeError(

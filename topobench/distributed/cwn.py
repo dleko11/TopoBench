@@ -25,7 +25,12 @@ from topobench.distributed.operators import (
     DistributedBoundaryOperator,
     distributed_graph_norm,
 )
-from topobench.distributed.scn import RANKS, encode_inputs, wrap_and_read_out
+from topobench.distributed.scn import (
+    RANKS,
+    batch_vectors,
+    encode_inputs,
+    wrap_and_read_out,
+)
 from topobench.nn.encoders.all_cell_encoder import AllCellFeatureEncoder
 from topobench.nn.readouts.propagate_signal_down import PropagateSignalDown
 from topobench.nn.wrappers.cell.cwn_wrapper import CWNWrapper
@@ -107,8 +112,9 @@ def build_ring_reference_batch(
     y: torch.Tensor,
     max_length: int,
     threads: int | None = None,
+    feature_lifting: str | None = "ProjectionSum",
 ) -> Data:
-    """Lift the whole graph with ``CellRingLifting`` (``ProjectionSum``).
+    """Lift the whole graph with ``CellRingLifting``.
 
     Parameters
     ----------
@@ -122,6 +128,8 @@ def build_ring_reference_batch(
         Longest ring.
     threads : int, optional
         Enumeration threads.
+    feature_lifting : str or None, optional
+        ``"ProjectionSum"``, or ``None`` for node features only.
 
     Returns
     -------
@@ -131,15 +139,13 @@ def build_ring_reference_batch(
     lifting = CellRingLifting(
         max_cell_length=max_length,
         threads=threads,
-        feature_lifting="ProjectionSum",
+        feature_lifting=feature_lifting,
         neighborhoods=["up_adjacency-1", "down_incidence-2"],
     )
     batch = lifting(Data(x=x_0, edge_index=edge_index, y=y))
-    for rank in RANKS:
-        batch[f"batch_{rank}"] = torch.zeros(
-            batch[f"x_{rank}"].size(0), dtype=torch.long
-        )
-    return batch
+    if "x_0" not in batch:
+        batch["x_0"] = x_0
+    return batch_vectors(batch)
 
 
 def cast_ring_batch(batch: Data, dtype: torch.dtype) -> Data:
@@ -158,7 +164,8 @@ def cast_ring_batch(batch: Data, dtype: torch.dtype) -> Data:
         The same batch, modified in place.
     """
     for rank in RANKS:
-        batch[f"x_{rank}"] = batch[f"x_{rank}"].to(dtype)
+        if f"x_{rank}" in batch:
+            batch[f"x_{rank}"] = batch[f"x_{rank}"].to(dtype)
     for key in ("incidence_1", "incidence_2", "adjacency_1"):
         batch[key] = batch[key].to(dtype)
     return batch
