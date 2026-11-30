@@ -40,11 +40,6 @@ from torch_geometric.datasets import (
     HeterophilousGraphDataset,
     Yelp,
 )
-from torchmetrics.functional.classification import (
-    multiclass_accuracy,
-    multiclass_auroc,
-    multilabel_f1_score,
-)
 
 from topobench.data.utils.split_utils import random_splitting
 from topobench.distributed.cwn import (
@@ -63,6 +58,12 @@ from topobench.distributed.halo import (
     canonical_edges,
     partition_nodes,
     vertex_weights,
+)
+from topobench.distributed.metrics import (
+    COUNTABLE,
+    metric_counts,
+    metric_from_counts,
+    metric_value,
 )
 from topobench.distributed.rings import owned_counts
 from topobench.distributed.runtime import (
@@ -346,33 +347,6 @@ def build_model(
     return model.to(dtype)
 
 
-def metric_value(name: str, logits, labels, num_classes: int) -> float:
-    """Compute the paper's metric (TopoBench evaluator settings).
-
-    Returns
-    -------
-    float
-        Accuracy, or macro AUROC for Questions.
-    """
-    logits, labels = logits.float().cpu(), labels.cpu()
-    if name == "f1_micro":  # TopoBench: multilabel F1 on sigmoid outputs
-        return float(
-            multilabel_f1_score(
-                logits.sigmoid(),
-                labels.long(),
-                num_labels=num_classes,
-                average="micro",
-            )
-        )
-    if name == "auroc":
-        return float(
-            multiclass_auroc(logits, labels, num_classes, average="macro")
-        )
-    return float(
-        multiclass_accuracy(logits, labels, num_classes, average="micro")
-    )
-
-
 def reference_batch(args, x, edge_index, labels, dtype):
     """Lift the whole graph with the model's TopoBench lifting.
 
@@ -571,6 +545,19 @@ def evaluate(
     """
     with torch.no_grad():
         logits = runner()["logits"]
+    if metric in COUNTABLE:  # sum per-node counts instead of gathering
+        counts = torch.stack(
+            [
+                metric_counts(
+                    metric,
+                    logits[runner.code == split],
+                    runner.labels[runner.code == split],
+                )
+                for split in splits
+            ]
+        )
+        counts = reduce_sum(counts, distributed)
+        return tuple(metric_from_counts(metric, row) for row in counts)
     out = []
     for split in splits:
         mask = runner.code == split
