@@ -5,9 +5,10 @@
 #    counts, no training-node diagnostics), so wall times are honest.
 #    Settings are the ones already selected: SCN constant lr 1e-2, projection
 #    dropout 0.5; EDHNN constant lr 3e-3, projection dropout 0, dropout 0.5.
-# 2. Cluster-TNN SCN, encoder-first (the fairness rule every other arm
-#    follows), Optuna settings, validation only: seed 0 alone for timing,
-#    then seeds 1-4 on separate GPUs.
+# 2. Cluster-TNN SCN and EDHNN, encoder-first (the fairness rule every other
+#    arm follows; for EDHNN, node features only), Optuna settings, with test
+#    (batched and 10-pass ensemble): seed 0 of each model first, then seeds
+#    1-4, one run per GPU.
 #
 # Logged to wandb (topobench-scalability / partition-before-lift).
 #
@@ -50,20 +51,34 @@ for i in 0 1 2 3 4; do
     ours edhnn "$i" --lr 0.003 --proj-dropout 0 --dropout 0.5
 done
 
-ctnn() {  # seed gpu
-    local seed="$1" gpu="$2" name="yelp_scn_ctnn_seed$1" start end status
+ctnn() {  # model seed gpu
+    local model="$1" seed="$2" gpu="$3" name="yelp_${1}_ctnn_seed$2" settings
+    if [[ "$model" == "scn" ]]; then
+        settings=(
+            model=simplicial/scn transforms=liftings/graph2simplicial_default
+            "transforms/liftings/graph2simplicial@transforms.graph2simplicial_lifting=clique_selective"
+            transforms.graph2simplicial_lifting.complex_dim=2
+            transforms.graph2simplicial_lifting.feature_lifting=null
+            +model.feature_encoder.encoder_first=true
+            optimizer.parameters.lr=0.001 model.feature_encoder.proj_dropout=0.3
+        )
+    else
+        settings=(
+            model=hypergraph/edgnn transforms=liftings/graph2hypergraph_default
+            "transforms/liftings/graph2hypergraph@transforms.graph2hypergraph_lifting=khop_large_scale"
+            transforms.graph2hypergraph_lifting.feature_lifting=null
+            "+model.feature_encoder.selected_dimensions=[0]"
+            optimizer.parameters.lr=0.0001 model.feature_encoder.proj_dropout=0
+            model.backbone.dropout=0.5
+        )
+    fi
+    local start end status
     start=$(date +%s.%N)
     CUDA_VISIBLE_DEVICES="$gpu" "$PY" -m topobench \
-        dataset=graph/yelp_for_partitioning model=simplicial/scn \
-        transforms=liftings/graph2simplicial_default \
-        "transforms/liftings/graph2simplicial@transforms.graph2simplicial_lifting=clique_selective" \
-        transforms.graph2simplicial_lifting.complex_dim=2 \
-        transforms.graph2simplicial_lifting.feature_lifting=null \
-        +model.feature_encoder.encoder_first=true \
+        dataset=graph/yelp_for_partitioning "${settings[@]}" \
         trainer=gpu "trainer.devices=[0]" \
-        optimizer.parameters.lr=0.001 optimizer.parameters.weight_decay=0 \
+        optimizer.parameters.weight_decay=0 \
         model.feature_encoder.out_channels=128 \
-        model.feature_encoder.proj_dropout=0.3 \
         dataset.dataloader_params.batch_size=1 \
         dataset.dataloader_params.num_workers=1 \
         dataset.split_params.split_type=fixed \
@@ -74,11 +89,11 @@ ctnn() {  # seed gpu
         dataset.loader.parameters.cluster.num_parts=7000 \
         trainer.max_epochs=300 trainer.min_epochs=1 \
         trainer.check_val_every_n_epoch=5 callbacks.early_stopping.patience=5 \
-        train=true test=false +trainer.enable_progress_bar=false \
-        extras.print_config=false extras.enforce_tags=false \
+        "test_inference.protocols=[batched,ensemble]" \
+        +trainer.enable_progress_bar=false extras.enforce_tags=false \
         paths.data_dir="$DATA_DIR" \
         logger=wandb logger.wandb.project="$PROJECT" \
-        +logger.wandb.entity="$ENTITY" logger.wandb.group=yelp-scn-ctnn \
+        +logger.wandb.entity="$ENTITY" logger.wandb.group="yelp-${model}-ctnn" \
         +logger.wandb.name="$name" \
         hydra.run.dir="$OUT/ctnn/runs/$name" > "$OUT/logs/$name.log" 2>&1
     status=$?
@@ -86,7 +101,21 @@ ctnn() {  # seed gpu
     echo "$name status=$status start=$start end=$end" >> "$OUT/ctnn_wall.txt"
     log "$name exit $status"
 }
-ctnn 0 0
-for i in 1 2 3 4; do ctnn "$i" "$((i - 1))" & done
+
+ctnn scn 0 0 &
+ctnn edhnn 0 1 &
+wait
+queue=()
+for model in scn edhnn; do
+    for seed in 1 2 3 4; do queue+=("$model $seed"); done
+done
+for gpu in $(seq 0 $((NPROC - 1))); do
+    (
+        for ((j = gpu; j < ${#queue[@]}; j += NPROC)); do
+            read -r model seed <<< "${queue[$j]}"
+            ctnn "$model" "$seed" "$gpu"
+        done
+    ) &
+done
 wait
 touch "$OUT/DONE"

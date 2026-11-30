@@ -10,9 +10,9 @@
 # 2. Per model: lr {1e-3, 3e-3, 1e-2} (constant, seed 42), then the best lr
 #    for 5 seeds. Weight decay, width and projection dropout are the
 #    Cluster-TNN Optuna values.
-# 3. Cluster-TNN on the same liftings, encoder-first, validation only:
-#    seed 0 of each model first (builds its cluster cache), then seeds 1-4,
-#    one run per GPU.
+# 3. Cluster-TNN on the same liftings, encoder-first, with test (batched
+#    and 10-pass ensemble): seed 0 of each model first (builds its
+#    cluster cache), then seeds 1-4, one run per GPU.
 #
 #   PY=... TORCHRUN=... DATA_DIR=... bash scripts/distributed/run_yelp_cwn_sccnn.sh
 set -u
@@ -151,8 +151,8 @@ ctnn() {  # model seed gpu
         dataset.loader.parameters.cluster.num_parts=7000 \
         trainer.max_epochs=300 trainer.min_epochs=1 \
         trainer.check_val_every_n_epoch=5 callbacks.early_stopping.patience=5 \
-        train=true test=false +trainer.enable_progress_bar=false \
-        extras.print_config=false extras.enforce_tags=false \
+        "test_inference.protocols=[batched,ensemble]" +trainer.enable_progress_bar=false \
+        extras.enforce_tags=false \
         paths.data_dir="$DATA_DIR" \
         logger=wandb logger.wandb.project="$PROJECT" \
         +logger.wandb.entity="$ENTITY" \
