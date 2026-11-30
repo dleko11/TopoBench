@@ -35,7 +35,7 @@ ours() {
     shift 4
     local common=(
         scripts/distributed/train_scn.py --model edhnn --encoder-first
-        --out "$OUT/$group" --wandb-project "$PROJECT"
+        --out "$OUT/$group/$name" --wandb-project "$PROJECT"
         --wandb-entity "$ENTITY" --wandb-group "$group" --wandb-name "$name"
         "$@"
     )
@@ -74,7 +74,7 @@ done
 BEST=$("$PY" - "$OUT/yelp-edhnn-grid" <<'EOF'
 import glob, json, sys
 best = max(
-    (json.load(open(f)) for f in glob.glob(f"{sys.argv[1]}/*.json")),
+    (json.load(open(f)) for f in glob.glob(f"{sys.argv[1]}/*/*.json")),
     key=lambda d: d.get("best", {}).get("val", -1),
 )
 print(best["args"]["lr"])
