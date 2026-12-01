@@ -24,6 +24,7 @@ compares logits, gradients and the loss of every training step):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import json
 import os
@@ -65,6 +66,7 @@ from topobench.distributed.metrics import (
     metric_from_counts,
     metric_value,
 )
+from topobench.distributed.offload import OffloadActivations
 from topobench.distributed.rings import owned_counts
 from topobench.distributed.runtime import (
     DistributedModel,
@@ -188,6 +190,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wandb-entity", default="topobench-scalability")
     parser.add_argument("--wandb-group", default=None)
     parser.add_argument("--wandb-name", default=None)
+    parser.add_argument(
+        "--offload-activations",
+        action="store_true",
+        help="Keep large activations saved for backward in pinned host "
+        "memory during training steps (exact; costs host transfers).",
+    )
     parser.add_argument(
         "--memory-snapshot",
         default=None,
@@ -647,16 +655,22 @@ def train(
     history, checks = [], []
     best = {"val": float("-inf")}
     bad_checks = 0
+    offload = (
+        OffloadActivations()
+        if args.offload_activations and device.type == "cuda"
+        else None
+    )
     wall_start = time.perf_counter()
     for epoch in range(1, args.max_epochs + 1):
         model.train()
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         start = time.perf_counter()
-        logits = runner()["logits"]
-        loss = supervised_loss(
-            logits, runner.labels, train_mask, train_count, multilabel
-        )
+        with offload if offload is not None else contextlib.nullcontext():
+            logits = runner()["logits"]
+            loss = supervised_loss(
+                logits, runner.labels, train_mask, train_count, multilabel
+            )
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         if distributed:
@@ -674,6 +688,7 @@ def train(
                 "loss": reduce_sum(loss.detach(), distributed).item(),
                 "seconds": seconds,
                 "lr": lr,
+                "offloaded_bytes": offload.reset() if offload else 0,
             }
         )
         if run is not None:
