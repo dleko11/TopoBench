@@ -660,11 +660,25 @@ def train(
         if args.offload_activations and device.type == "cuda"
         else None
     )
+    peak_overall = 0
+
+    def phase_peak(reset: bool) -> int:
+        # Peak allocated bytes since the last reset; optionally start anew.
+        nonlocal peak_overall
+        if device.type != "cuda":
+            return 0
+        peak = torch.cuda.max_memory_allocated(device)
+        peak_overall = max(peak_overall, peak)
+        if reset:
+            torch.cuda.reset_peak_memory_stats(device)
+        return peak
+
     wall_start = time.perf_counter()
     for epoch in range(1, args.max_epochs + 1):
         model.train()
         if device.type == "cuda":
             torch.cuda.synchronize(device)
+        phase_peak(reset=True)
         start = time.perf_counter()
         with offload if offload is not None else contextlib.nullcontext():
             logits = runner()["logits"]
@@ -689,6 +703,7 @@ def train(
                 "seconds": seconds,
                 "lr": lr,
                 "offloaded_bytes": offload.reset() if offload else 0,
+                "step_peak_bytes": phase_peak(reset=False),
             }
         )
         if run is not None:
@@ -703,6 +718,7 @@ def train(
         if epoch % args.val_every:
             continue
         model.eval()
+        phase_peak(reset=True)
         eval_start = time.perf_counter()
         diagnostics = args.train_diagnostics
         scores = evaluate(
@@ -719,6 +735,7 @@ def train(
             "val": val,
             "test": test,
             "eval_seconds": eval_seconds,
+            "eval_peak_bytes": phase_peak(reset=False),
         }
         logged = {}
         if diagnostics:
@@ -761,6 +778,7 @@ def train(
         "checks": checks,
         "best": best,
         "train_wall_seconds": time.perf_counter() - wall_start,
+        "peak_bytes": max(peak_overall, phase_peak(reset=False)),
     }
 
 
@@ -1154,10 +1172,11 @@ def main() -> None:
             (out / name).write_text(json.dumps(report, indent=1))
             print(f"OOM during {phase}; wrote {out / name}", flush=True)
             return
-        train_peak = (
+        train_peak = max(
+            outcome.get("peak_bytes", 0),
             torch.cuda.max_memory_allocated(device)
             if device.type == "cuda"
-            else 0
+            else 0,
         )
         traffic = runner.plan.traffic.sent if distributed else {}
         local = {
