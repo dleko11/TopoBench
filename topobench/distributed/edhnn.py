@@ -182,9 +182,9 @@ def edhnn_forward(model, features, exchange, graph_norm, encode=None) -> dict:
         ``[x_0]`` (unused when ``encode`` is given).
     exchange : object
         Node-hyperedge incidence operator with ``gather`` (owned plus ghost
-        member rows), ``push`` (partial node sums to owners) and a local
-        ``matrix`` whose rows are those member rows and whose columns are
-        the owned hyperedges.
+        member rows), ``push`` (partial node sums to owners), and the
+        ``indices()`` and ``num_cofaces`` of a local matrix whose rows are
+        those member rows and whose columns are the owned hyperedges.
     graph_norm : callable or None
         ``graph_norm(norm_module, x, rank)`` with whole-graph statistics.
     encode : callable, optional
@@ -198,8 +198,8 @@ def edhnn_forward(model, features, exchange, graph_norm, encode=None) -> dict:
     network = model.backbone.backbone
     _check_supported(network)
     conv = network.conv
-    rows, cols = exchange.matrix.indices()
-    num_edges = exchange.matrix.size(1)
+    rows, cols = exchange.indices()
+    num_edges = exchange.num_cofaces
     if encode is not None:
         x0 = encode(0)
     else:

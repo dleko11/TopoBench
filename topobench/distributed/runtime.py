@@ -75,6 +75,62 @@ class TrafficLog:
         self.calls.clear()
 
 
+def _compressed(
+    rows: torch.Tensor,
+    cols: torch.Tensor,
+    values: torch.Tensor,
+    num_rows: int,
+    num_cols: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """CSR parts (row pointers, column indices, values) of a sparse matrix.
+
+    Indices are 32-bit on the GPU when they fit (cuSPARSE takes both).
+    Repeated entries stay separate; every product sums them, as coalescing
+    would.
+
+    Parameters
+    ----------
+    rows, cols : torch.Tensor
+        Row and column of every stored entry.
+    values : torch.Tensor
+        Entry values.
+    num_rows, num_cols : int
+        Matrix shape.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        Row pointers, column indices and values, ordered by row then column.
+    """
+    order = torch.argsort(rows * max(num_cols, 1) + cols)
+    crow = torch.zeros(num_rows + 1, dtype=torch.long, device=rows.device)
+    torch.cumsum(torch.bincount(rows, minlength=num_rows), 0, out=crow[1:])
+    small = max(rows.numel(), num_rows, num_cols) < 2**31 - 1
+    index = torch.int32 if small and rows.device.type == "cuda" else torch.long
+    return crow.to(index), cols[order].to(index), values[order]
+
+
+class _SparseProduct(torch.autograd.Function):
+    """``A x`` whose backward ``A^T g`` uses the stored transpose.
+
+    Autograd's own sparse products transpose and re-sort ``A`` in every
+    backward pass; here both orientations are built once.
+    """
+
+    @staticmethod
+    def forward(ctx, operator, transpose, x):
+        ctx.operator, ctx.transpose = operator, transpose
+        return operator.product(x, transpose)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return (
+            None,
+            None,
+            ctx.operator.product(grad.contiguous(), not ctx.transpose),
+        )
+
+
 def _all_to_all_counts(counts: torch.Tensor) -> torch.Tensor:
     """Tell every process how many items this process will send it.
 
@@ -99,10 +155,23 @@ class TorchDistBoundaryOperator:
     Same interface as ``BoundaryOperator`` (``up``, ``down``, ``up_diagonal``)
     plus ``fold``, acting on this process's owned rows only.
 
+    The local block is kept in CSR form in both orientations (``B`` for
+    ``fold``, ``B^T`` for ``expand``), with 32-bit indices on the GPU and one
+    shared value array when all values are equal, as for the unsigned
+    incidences used here: 12 bytes per stored entry instead of 40 for a
+    coalesced COO matrix and its transpose. The backward pass of each
+    product uses the other orientation, so no product copies or re-sorts
+    the matrix.
+
     Parameters
     ----------
-    matrix : torch.Tensor
-        Sparse ``(n_owned_faces + n_ghosts, n_owned_cofaces)`` local block.
+    rows, cols : torch.Tensor
+        Entries of the ``(n_owned_faces + n_ghosts, n_owned_cofaces)`` local
+        block, on the compute device.
+    values : torch.Tensor
+        Entry values.
+    shape : tuple[int, int]
+        Shape of the local block.
     num_owned_faces : int
         Owned face rows at the top of ``matrix``.
     send_index : torch.Tensor
@@ -119,7 +188,10 @@ class TorchDistBoundaryOperator:
 
     def __init__(
         self,
-        matrix: torch.Tensor,
+        rows: torch.Tensor,
+        cols: torch.Tensor,
+        values: torch.Tensor,
+        shape: tuple[int, int],
         num_owned_faces: int,
         send_index: torch.Tensor,
         send_counts: list[int],
@@ -127,8 +199,12 @@ class TorchDistBoundaryOperator:
         traffic: TrafficLog,
         name: str,
     ) -> None:
-        self.matrix = matrix.coalesce()
-        self.matrix_t = self.matrix.transpose(0, 1).coalesce()
+        self.shape = (int(shape[0]), int(shape[1]))
+        uniform = values.numel() > 0 and bool((values == values[0]).all())
+        self.csr = _compressed(rows, cols, values, *self.shape)
+        self.csr_t = _compressed(cols, rows, values, *self.shape[::-1])
+        if uniform:  # one value array serves both orientations
+            self.csr_t = (*self.csr_t[:2], self.csr[2])
         self.num_owned_faces = num_owned_faces
         self.send_index = send_index
         self.send_counts = send_counts
@@ -136,6 +212,57 @@ class TorchDistBoundaryOperator:
         self.traffic = traffic
         self.name = name
         self._diagonal = None
+
+    @property
+    def num_cofaces(self) -> int:
+        """Owned cofaces (columns of the local block)."""
+        return self.shape[1]
+
+    def product(
+        self,
+        x: torch.Tensor,
+        transpose: bool = False,
+        values: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Multiply by the local block or its transpose (no autograd).
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Dense signal on the matrix's column space.
+        transpose : bool, optional
+            Use ``B^T`` instead of ``B``.
+        values : torch.Tensor, optional
+            Values replacing ``B``'s, in its CSR order.
+
+        Returns
+        -------
+        torch.Tensor
+            Dense product.
+        """
+        crow, col, stored = self.csr_t if transpose else self.csr
+        matrix = torch.sparse_csr_tensor(
+            crow,
+            col,
+            stored if values is None else values,
+            size=self.shape[::-1] if transpose else self.shape,
+        )
+        return matrix @ x
+
+    def indices(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Row and column of every entry of the local block (int64).
+
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor]
+            Rows and columns, ordered by row.
+        """
+        crow, col, _ = self.csr
+        rows = torch.repeat_interleave(
+            torch.arange(self.shape[0], device=col.device),
+            (crow[1:] - crow[:-1]).long(),
+        )
+        return rows, col.long()
 
     def _pull(self, x: torch.Tensor) -> torch.Tensor:
         outgoing = x[self.send_index]
@@ -161,7 +288,7 @@ class TorchDistBoundaryOperator:
             Owned coface signal.
         """
         buffer = torch.cat([x, self._pull(x)])
-        return torch.sparse.mm(self.matrix_t, buffer)
+        return _SparseProduct.apply(self, True, buffer)
 
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         """Owned face rows followed by the pulled ghost face rows.
@@ -202,26 +329,20 @@ class TorchDistBoundaryOperator:
         )
         return owned.index_add(0, self.send_index, received)
 
-    def fold(
-        self, y: torch.Tensor, matrix: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def fold(self, y: torch.Tensor) -> torch.Tensor:
         r"""Compute :math:`B y` for owned faces (pushes ghost partial sums).
 
         Parameters
         ----------
         y : torch.Tensor
             Owned coface signal.
-        matrix : torch.Tensor, optional
-            Local block to use instead of ``B``'s.
 
         Returns
         -------
         torch.Tensor
             Owned face signal.
         """
-        return self.push(
-            torch.sparse.mm(self.matrix if matrix is None else matrix, y)
-        )
+        return self.push(_SparseProduct.apply(self, False, y))
 
     def up(self, x: torch.Tensor) -> torch.Tensor:
         r"""Apply :math:`BB^\top` to an owned face signal.
@@ -262,14 +383,11 @@ class TorchDistBoundaryOperator:
             Owned face vector.
         """
         if self._diagonal is None:
-            squared = torch.sparse_coo_tensor(
-                self.matrix.indices(),
-                self.matrix.values().square(),
-                self.matrix.shape,
-            ).coalesce()
-            ones = self.matrix.values().new_ones((self.matrix.size(1), 1))
+            values = self.csr[2]
+            ones = values.new_ones((self.shape[1], 1))
             with torch.no_grad():
-                self._diagonal = self.fold(ones, matrix=squared).squeeze(1)
+                partial = self.product(ones, values=values.square())
+                self._diagonal = self.push(partial).squeeze(1)
         return self._diagonal
 
 
@@ -411,16 +529,14 @@ def build_local_plan(
                 "A requested face is missing at its owner; the halo does not "
                 "cover every face of the owned cells."
             )
-        matrix = torch.sparse_coo_tensor(
-            torch.stack([rows, columns]),
-            torch.ones(rows.numel(), dtype=dtype),
-            size=(
+        boundary[rank] = TorchDistBoundaryOperator(
+            rows=rows.to(device),
+            cols=columns.to(device),
+            values=torch.ones(rows.numel(), dtype=dtype, device=device),
+            shape=(
                 own_keys.numel() + requests.size(0),
                 shard.owned[rank].size(0),
             ),
-        ).to(device)
-        boundary[rank] = TorchDistBoundaryOperator(
-            matrix=matrix,
             num_owned_faces=own_keys.numel(),
             send_index=send_index.to(device),
             send_counts=send_counts.tolist(),
