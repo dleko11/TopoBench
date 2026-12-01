@@ -217,10 +217,18 @@ def linkx_mat(name: str, root: Path) -> dict:
     if not path.exists():
         text = urllib.request.urlopen(LINKX_UTILS, timeout=60).read().decode()
         drive_id = re.search(rf"'{name}'\s*:\s*'([\w-]+)'", text).group(1)
-        import gdown
-
         root.mkdir(parents=True, exist_ok=True)
-        gdown.download(id=drive_id, output=str(path), quiet=True)
+        url = (
+            "https://drive.usercontent.google.com/download"
+            f"?id={drive_id}&export=download&confirm=t"
+        )
+        partial = path.with_suffix(".part")
+        urllib.request.urlretrieve(url, partial)
+        with partial.open("rb") as handle:
+            if handle.read(1) == b"<":  # an HTML page instead of the file
+                partial.unlink()
+                raise RuntimeError(f"Drive returned a web page for {name}")
+        partial.rename(path)
     return scipy.io.loadmat(path)
 
 
