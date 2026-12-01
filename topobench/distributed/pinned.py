@@ -8,17 +8,17 @@ page-locks exactly its bytes with ``cudaHostRegister``; the registration is
 dropped when the tensor is garbage collected.
 
 Given a GPU, the buffer's pages are also placed on that GPU's NUMA node
-(``mbind``) before they are locked. Copies to host memory on another node
-cross the socket interconnect; on an 8-GPU A100 node with every GPU copying
-at once, that cut device-to-host bandwidth from about 9 to 0.7 GB/s for
-GPUs sharing a PCIe switch (``scripts/distributed/host_bandwidth.py``).
+(the pages are locked from a thread running on that node's CPUs). Copies to
+host memory on another node cross the socket interconnect; on an A100 node
+with six GPUs copying at once, that cut device-to-host bandwidth from about
+9 to 0.7 GB/s for GPUs sharing a PCIe switch
+(``scripts/distributed/host_bandwidth.py``).
 """
 
 from __future__ import annotations
 
 import ctypes
 import os
-import platform
 import weakref
 
 import torch
@@ -65,36 +65,6 @@ def gpu_numa_node(device: torch.device) -> int:
         return -1
 
 
-def _place_on_node(pointer: int, size: int, node: int) -> bool:
-    """Ask Linux to allocate the pages of a range on one NUMA node.
-
-    Returns
-    -------
-    bool
-        Whether the policy was set.
-    """
-    if node < 0 or node >= 64 or platform.machine() != "x86_64":
-        return False
-    page = os.sysconf("SC_PAGE_SIZE")
-    start = (pointer + page - 1) // page * page
-    end = (pointer + size) // page * page
-    if end <= start:
-        return False
-    mask = ctypes.c_ulong(1 << node)
-    libc = ctypes.CDLL(None, use_errno=True)
-    mbind, bind = 237, 2  # SYS_mbind and MPOL_BIND on x86_64
-    result = libc.syscall(
-        mbind,
-        ctypes.c_void_p(start),
-        ctypes.c_ulong(end - start),
-        bind,
-        ctypes.byref(mask),
-        ctypes.c_ulong(65),
-        0,
-    )
-    return result == 0
-
-
 def pinned_empty(
     shape, dtype: torch.dtype, device: torch.device | None = None
 ) -> torch.Tensor:
@@ -122,13 +92,23 @@ def pinned_empty(
     if size == 0:
         return tensor
     pointer = tensor.data_ptr()
+    # Registration faults the pages in on this thread, and Linux places
+    # each page on the node of the CPU that first touches it: run this
+    # thread on the GPU's CPUs meanwhile.
+    previous = os.sched_getaffinity(0)
+    local = set()
     if device is not None and torch.device(device).type == "cuda":
-        _place_on_node(pointer, size, gpu_numa_node(device))
+        local = gpu_local_cpus(device) & previous
     try:
+        if local:
+            os.sched_setaffinity(0, local)
         error = torch.cuda.cudart().cudaHostRegister(pointer, size, 0)
         failed = int(error) != 0
     except Exception:
         failed = True
+    finally:
+        if local:
+            os.sched_setaffinity(0, previous)
     if failed:
         return torch.empty(shape, dtype=dtype, pin_memory=True)
     weakref.finalize(tensor, _unregister, pointer)
