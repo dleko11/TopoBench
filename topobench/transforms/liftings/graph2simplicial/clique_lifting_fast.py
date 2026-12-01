@@ -1,5 +1,6 @@
 """Fast clique lifting bypassing toponetx object construction."""
 
+import networkx as nx
 import torch_geometric
 
 from topobench.data.utils.utils import get_complex_connectivity_from_incidences
@@ -66,7 +67,7 @@ class SimplicialCliqueLiftingFast(Graph2SimplicialLifting):
 
         # Preserve edge attributes if applicable
         if self.contains_edge_attr and simplices_by_rank[1].shape[0] == (
-            graph.number_of_edges()
+            graph.number_of_edges() - nx.number_of_selfloops(graph)
         ):
             edge_features = get_preserved_edge_features(graph, sorted_edges)
             if edge_features is not None:

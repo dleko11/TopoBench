@@ -26,7 +26,7 @@ def build_clique_complex_incidences(
         Whether incidence values should carry orientation signs.
     num_nodes : int, optional
         Number of feature-bearing graph nodes. When provided, edges outside
-        ``range(num_nodes)`` are ignored.
+        ``range(num_nodes)`` are ignored. Self-loops are always ignored.
 
     Returns
     -------
@@ -36,6 +36,9 @@ def build_clique_complex_incidences(
     num_nodes = graph.number_of_nodes() if num_nodes is None else num_nodes
     valid_nodes = set(range(num_nodes))
     graph = graph.subgraph(valid_nodes).copy()
+    # A simplex has distinct vertices. A self-loop (v, v) would otherwise
+    # become an edge whose boundary v - v coalesces to one stored zero.
+    graph.remove_edges_from(list(nx.selfloop_edges(graph)))
     simplices_by_rank = [None] * (complex_dim + 1)
     simplices_by_rank[0] = torch.arange(num_nodes).view(-1, 1)
 

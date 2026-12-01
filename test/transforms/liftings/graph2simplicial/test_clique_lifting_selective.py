@@ -190,6 +190,48 @@ def test_selective_lists_each_triangle_once_in_two_dimensional_lifting():
     _assert_common_lifted_data(ref, selective, max_rank=2)
 
 
+@pytest.mark.parametrize("complex_dim", [2, 3])
+def test_selective_ignores_self_loops(complex_dim):
+    """Verify a self-loop at every node lifts like the graph without them.
+
+    Parameters
+    ----------
+    complex_dim : int
+        Maximum simplicial rank.
+    """
+    edges = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3), (2, 4), (3, 4)]
+    edge_index = torch.tensor(
+        [
+            [node for edge in edges for node in (edge[0], edge[1])],
+            [node for edge in edges for node in (edge[1], edge[0])],
+        ],
+        dtype=torch.long,
+    )
+    loops = torch.arange(5).repeat(2, 1)
+    clean = torch_geometric.data.Data(
+        x=torch.randn(5, 3), edge_index=edge_index, num_nodes=5
+    )
+    looped = clean.clone()
+    looped.edge_index = torch.cat([edge_index, loops], dim=1)
+    lifting = SimplicialCliqueLiftingSelective(
+        complex_dim=complex_dim,
+        signed=False,
+        neighborhoods=["hodge_laplacian-0", "up_laplacian-1"],
+    )
+    expected = lifting.forward(clean.clone())
+    lifted = lifting.forward(looped)
+
+    assert lifted.shape[1] == len(edges)
+    _assert_common_lifted_data(expected, lifted, max_rank=complex_dim)
+    for key in ["hodge_laplacian_0", "up_laplacian_1"]:
+        _assert_sparse_close(expected[key], lifted[key])
+    incidence_1 = lifted["incidence_1"].coalesce()
+    assert torch.equal(
+        torch.bincount(incidence_1.indices()[1], minlength=len(edges)),
+        torch.full((len(edges),), 2),
+    )
+
+
 @pytest.mark.parametrize(
     ("edge_index", "expected_shape"),
     [

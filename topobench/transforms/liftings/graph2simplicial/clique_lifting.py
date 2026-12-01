@@ -115,7 +115,8 @@ class SimplicialCliqueLiftingSelective(Graph2SimplicialLifting):
         if (
             self.contains_edge_attr
             and len(simplices_by_rank) > 1
-            and simplices_by_rank[1].shape[0] == graph.number_of_edges()
+            and simplices_by_rank[1].shape[0]
+            == graph.number_of_edges() - nx.number_of_selfloops(graph)
         ):
             edge_features = get_preserved_edge_features(graph, sorted_edges)
             if edge_features is not None:

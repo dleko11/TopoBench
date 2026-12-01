@@ -11,6 +11,8 @@
 # 2. Cluster-TNN SCN seed 0, encoder-first, alone on one GPU, with test
 #    (batched and 10-pass ensemble), for timing on the same hardware.
 #    (Cluster-TNN EDHNN's encoder-first timing on A100-40GB already exists.)
+#    Needs the clique lifting without self-loops (Yelp has one per node),
+#    so both methods run the same complex.
 #
 # Logged to wandb (topobench-scalability / partition-before-lift).
 #
@@ -22,6 +24,7 @@ PY="${PY:-python}"
 TORCHRUN="${TORCHRUN:-torchrun}"
 DATA_DIR="${DATA_DIR:-datasets}"
 NPROC="${NPROC:-6}"
+OURS="${OURS-scn edhnn}"  # OURS= (empty) runs only the Cluster-TNN seed
 OUT="${OUT:-logs/distributed/yelp_timed}"
 PROJECT="${WANDB_PROJECT:-partition-before-lift}"
 ENTITY="${WANDB_ENTITY:-topobench-scalability}"
@@ -46,11 +49,13 @@ ours() {  # model seed ARGS...
     log "$name exit $?"
 }
 
-for i in 0 1 2 3 4; do
-    ours scn "$i" --lr 0.01 --proj-dropout 0.5
-done
-for i in 0 1 2 3 4; do
-    ours edhnn "$i" --lr 0.003 --proj-dropout 0 --dropout 0.5
+for model in $OURS; do
+    for i in 0 1 2 3 4; do
+        case "$model" in
+            scn) ours scn "$i" --lr 0.01 --proj-dropout 0.5 ;;
+            edhnn) ours edhnn "$i" --lr 0.003 --proj-dropout 0 --dropout 0.5 ;;
+        esac
+    done
 done
 
 name=yelp_scn_ctnn_seed0
