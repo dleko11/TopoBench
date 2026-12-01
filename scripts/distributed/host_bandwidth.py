@@ -19,7 +19,7 @@ import time
 import torch
 import torch.distributed as dist
 
-from topobench.distributed.pinned import pinned_empty
+from topobench.distributed.pinned import bind_to_gpu, pinned_empty
 
 
 def timed_copies(device_tensor, host, repeats: int) -> tuple[float, float]:
@@ -46,11 +46,17 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--gb", type=float, default=4.0)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument(
+        "--bind",
+        action="store_true",
+        help="Run each process on its GPU's NUMA-local CPUs first.",
+    )
     args = parser.parse_args()
     dist.init_process_group("nccl")
     me, world = dist.get_rank(), dist.get_world_size()
     device = torch.device(f"cuda:{int(os.environ.get('LOCAL_RANK', 0))}")
     torch.cuda.set_device(device)
+    cpus = bind_to_gpu(device) if args.bind else []
     numel = int(args.gb * 2**30 / 4)
     gb = numel * 4 / 1e9
 
@@ -74,7 +80,7 @@ def main() -> None:
     rows["together"] = timed_copies(device_tensor, host, args.repeats)
     dist.barrier()
     line = (
-        f"rank {me}: {gb:.1f} GB | pin (torch) {torch_pin:.2f} s, "
+        f"rank {me}{' cpus ' + str(cpus[:2]) if cpus else ''}: {gb:.1f} GB | pin (torch) {torch_pin:.2f} s, "
         f"pin (exact) {exact_pin:.2f} s | "
         + " | ".join(
             f"{name}: to host {gb / d2h:.1f} GB/s, to GPU {gb / h2d:.1f} GB/s"
