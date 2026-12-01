@@ -34,10 +34,12 @@ def _walk_into(value) -> bool:
     return hasattr(value, "__dict__") and module.startswith(_OWNED_MODULES)
 
 
-def _map_tensors(value, fn, memo: dict):
+def _map_tensors(value, fn, memo: dict, root: bool = False):
     """Replace every tensor reachable from ``value`` with ``fn(tensor)``.
 
-    Lists, dicts and objects are updated in place; tuples are rebuilt.
+    Lists, dicts and objects are updated in place; tuples are rebuilt. The
+    root object's attributes are always searched; deeper objects only when
+    they belong to this repository.
 
     Returns
     -------
@@ -63,7 +65,11 @@ def _map_tensors(value, fn, memo: dict):
     if isinstance(value, tuple) and not hasattr(value, "_fields"):
         memo[key] = rebuilt = tuple(_map_tensors(v, fn, memo) for v in value)
         return rebuilt
-    if _walk_into(value):
+    if _walk_into(value) or (
+        root
+        and hasattr(value, "__dict__")
+        and not isinstance(value, torch.nn.Module)
+    ):
         memo[key] = value
         attributes = vars(value)
         for name in list(attributes):
@@ -122,7 +128,7 @@ class HostParking:
             self._home[id(host)] = (host, tensor.device)
             return host
 
-        _map_tensors(self.root, to_host, {})
+        _map_tensors(self.root, to_host, {}, root=True)
         for device in devices:
             torch.cuda.synchronize(device)
         self._restored.clear()
@@ -142,7 +148,7 @@ class HostParking:
             self._restored[id(restored)] = (weakref.ref(restored), tensor)
             return restored
 
-        _map_tensors(self.root, to_device, {})
+        _map_tensors(self.root, to_device, {}, root=True)
         self.parked = False
 
 
