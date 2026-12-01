@@ -784,6 +784,14 @@ def train(
                 "swap_seconds": swap_seconds,
             }
         )
+        if not distributed or dist.get_rank() == 0:
+            row = history[-1]
+            print(
+                f"epoch {epoch} loss {row['loss']:.6f} {seconds:.2f} s "
+                f"step peak {row['step_peak_bytes'] / 1e9:.1f} GB "
+                f"GPU used {row['device_used_bytes'] / 1e9:.1f} GB",
+                flush=True,
+            )
         if run is not None:
             run.log(
                 {
