@@ -10,7 +10,7 @@
 # 2. Per model: lr {1e-3, 3e-3, 1e-2} (constant, seed 42), then the best lr
 #    for 5 seeds. Weight decay, width and projection dropout are the
 #    Cluster-TNN Optuna values.
-# 3. Cluster-TNN on the same liftings, encoder-first, with test (batched
+# 3. Cluster-TNN (CTNN_MODELS) on the same liftings, encoder-first, with test (batched
 #    and 10-pass ensemble): seed 0 of each model first (builds its
 #    cluster cache), then seeds 1-4, one run per GPU.
 #
@@ -23,6 +23,9 @@ TORCHRUN="${TORCHRUN:-torchrun}"
 DATA_DIR="${DATA_DIR:-datasets}"
 NPROC="${NPROC:-6}"
 MODELS="${MODELS:-cwn sccnn}"
+# Cluster-TNN reruns only where an exact run exists (SCCNN with tetrahedra
+# does not fit 6 x A100-80GB).
+CTNN_MODELS="${CTNN_MODELS:-cwn}"
 OUT="${OUT:-logs/distributed/yelp_cwn_sccnn}"
 PROJECT="${WANDB_PROJECT:-partition-before-lift}"
 ENTITY="${WANDB_ENTITY:-topobench-scalability}"
@@ -166,13 +169,13 @@ ctnn() {  # model seed gpu
 }
 
 gpu=0
-for model in $MODELS; do  # seed 0 of each model, one GPU each
+for model in $CTNN_MODELS; do  # seed 0 of each model, one GPU each
     ctnn "$model" 0 "$gpu" &
     gpu=$((gpu + 1))
 done
 wait
 queue=()
-for model in $MODELS; do
+for model in $CTNN_MODELS; do
     for seed in 1 2 3 4; do queue+=("$model $seed"); done
 done
 for gpu in $(seq 0 $((NPROC - 1))); do
