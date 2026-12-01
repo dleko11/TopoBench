@@ -51,6 +51,11 @@ def main() -> None:
         action="store_true",
         help="Run each process on its GPU's NUMA-local CPUs first.",
     )
+    parser.add_argument(
+        "--local-memory",
+        action="store_true",
+        help="Place the pinned buffer on the GPU's NUMA node (mbind).",
+    )
     args = parser.parse_args()
     dist.init_process_group("nccl")
     me, world = dist.get_rank(), dist.get_world_size()
@@ -65,7 +70,9 @@ def main() -> None:
     torch_pin = time.perf_counter() - start
     del rounded
     start = time.perf_counter()
-    host = pinned_empty((numel,), torch.float32)
+    host = pinned_empty(
+        (numel,), torch.float32, device if args.local_memory else None
+    )
     exact_pin = time.perf_counter() - start
     host.fill_(1.0)
     device_tensor = torch.ones(numel, device=device)

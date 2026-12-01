@@ -10,7 +10,8 @@ values are bit-identical; the cost is the host transfers.
 Transfers are kept cheap:
 
 * host buffers are page-locked once and reused by later steps (the same
-  graph saves the same shapes every step), with exactly the bytes needed;
+  graph saves the same shapes every step), with exactly the bytes needed,
+  on the GPU's NUMA node;
 * copies to the host run on a side stream, overlapping the forward pass;
   the GPU tensor is released when its copy has finished;
 * a tensor saved by several operations is copied once.
@@ -94,12 +95,12 @@ class OffloadActivations(torch.autograd.graph.saved_tensors_hooks):
 
         super().__init__(pack, unpack)
 
-    def _buffer(self, numel: int, dtype: torch.dtype) -> torch.Tensor:
+    def _buffer(self, numel: int, dtype: torch.dtype, device) -> torch.Tensor:
         free = self._pool[(numel, dtype)]
         if free:
             buffer = free.pop()
         else:
-            buffer = pinned_empty((numel,), dtype)
+            buffer = pinned_empty((numel,), dtype, device)
             self.pinned_bytes += buffer.numel() * buffer.element_size()
         self._in_use.append(((numel, dtype), buffer))
         return buffer
@@ -109,7 +110,7 @@ class OffloadActivations(torch.autograd.graph.saved_tensors_hooks):
         stream = self._streams.get(device)
         if stream is None:
             stream = self._streams[device] = torch.cuda.Stream(device)
-        buffer = self._buffer(tensor.numel(), tensor.dtype)
+        buffer = self._buffer(tensor.numel(), tensor.dtype, device)
         stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream):
             buffer.view(tensor.shape).copy_(tensor, non_blocking=True)

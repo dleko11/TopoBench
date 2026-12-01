@@ -123,7 +123,7 @@ class HostParking:
             entry = self._restored.get(id(tensor))
             if entry is not None and entry[0]() is tensor:
                 return entry[1]  # unchanged since the last unpark
-            host = pinned_empty(tensor.shape, tensor.dtype)
+            host = pinned_empty(tensor.shape, tensor.dtype, tensor.device)
             host.copy_(tensor, non_blocking=True)
             self._home[id(host)] = (host, tensor.device)
             return host
