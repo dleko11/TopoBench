@@ -189,6 +189,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wandb-group", default=None)
     parser.add_argument("--wandb-name", default=None)
     parser.add_argument(
+        "--memory-snapshot",
+        default=None,
+        help="Directory for CUDA allocator snapshots, one per process, "
+        "dumped on out-of-memory and at the end (open in "
+        "pytorch.org/memory_viz or summarise with memory_breakdown.py).",
+    )
+    parser.add_argument(
         "--train-diagnostics",
         action="store_true",
         help="At every check also score the training nodes (in the full "
@@ -988,6 +995,16 @@ def main() -> None:
     )
     if device.type == "cuda":
         torch.cuda.set_device(device)
+    snapshot = None
+    if args.memory_snapshot and device.type == "cuda":
+        Path(args.memory_snapshot).mkdir(parents=True, exist_ok=True)
+        torch.cuda.memory._record_memory_history(max_entries=200_000)
+
+        def snapshot(tag: str) -> None:
+            torch.cuda.memory._dump_snapshot(
+                f"{args.memory_snapshot}/rank{me}_{tag}.pickle"
+            )
+
     dtype = getattr(torch, args.dtype)
     spec = DATASETS[args.dataset]
 
@@ -1092,6 +1109,8 @@ def main() -> None:
                 run=run,
             )
         except torch.cuda.OutOfMemoryError:
+            if snapshot is not None:
+                snapshot(f"oom_{phase}")
             if run is not None:
                 run.summary.update({"oom": True, "oom_phase": phase})
                 run.finish(exit_code=1)
@@ -1158,6 +1177,8 @@ def main() -> None:
             "mean_epoch_seconds": sum(e["seconds"] for e in epochs[1:])
             / max(len(epochs) - 1, 1),
         }
+    if snapshot is not None:
+        snapshot("end")
     if me == 0:
         report["args"] = vars(args)
         out = Path(args.out)
