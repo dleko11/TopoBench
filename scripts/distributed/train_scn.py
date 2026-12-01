@@ -66,7 +66,9 @@ from topobench.distributed.metrics import (
     metric_from_counts,
     metric_value,
 )
+from topobench.distributed import managed
 from topobench.distributed.offload import OffloadActivations
+from topobench.distributed.residency import Residency
 from topobench.distributed.rings import owned_counts
 from topobench.distributed.runtime import (
     DistributedModel,
@@ -197,6 +199,19 @@ def parse_args() -> argparse.Namespace:
         "memory during training steps (exact; costs host transfers).",
     )
     parser.add_argument(
+        "--managed-memory",
+        action="store_true",
+        help="Allocate every GPU tensor in CUDA managed memory, so a "
+        "process may hold more than its GPU (pages migrate on demand).",
+    )
+    parser.add_argument(
+        "--park-idle-graph",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Inductive runs: keep the structure of the graph not in use "
+        "(evaluation graph while training, and vice versa) in host memory.",
+    )
+    parser.add_argument(
         "--memory-snapshot",
         default=None,
         help="Directory for CUDA allocator snapshots, one per process, "
@@ -242,6 +257,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--out", default="logs/distributed/train")
     args = parser.parse_args()
+    if args.managed_memory and (
+        args.offload_activations or args.memory_snapshot
+    ):
+        parser.error(
+            "--managed-memory replaces PyTorch's allocator; it cannot be "
+            "combined with --offload-activations or --memory-snapshot."
+        )
     spec = MODELS[args.model]
     if args.n_layers is None:
         args.n_layers = spec["n_layers"]
@@ -534,6 +556,47 @@ class OneGPU:
         return self.forward()
 
 
+def gpu_peak(device: torch.device) -> int:
+    """Peak allocated GPU bytes since the last ``reset_gpu_peak``.
+
+    With managed memory this may exceed the GPU's capacity.
+
+    Returns
+    -------
+    int
+        Bytes (0 on the CPU).
+    """
+    if device.type != "cuda":
+        return 0
+    if managed.enabled():
+        return managed.peak_bytes()
+    return torch.cuda.max_memory_allocated(device)
+
+
+def reset_gpu_peak(device: torch.device) -> None:
+    """Restart the peak statistic at the current allocation."""
+    if device.type != "cuda":
+        return
+    if managed.enabled():
+        managed.reset_peak()
+    else:
+        torch.cuda.reset_peak_memory_stats(device)
+
+
+def device_used(device: torch.device) -> int:
+    """Bytes the GPU holds right now (all processes, cache included).
+
+    Returns
+    -------
+    int
+        Total minus free device memory (0 on the CPU).
+    """
+    if device.type != "cuda":
+        return 0
+    free, total = torch.cuda.mem_get_info(device)
+    return total - free
+
+
 def reduce_sum(value: torch.Tensor, distributed: bool) -> torch.Tensor:
     """Sum a tensor across processes when distributed.
 
@@ -617,6 +680,7 @@ def train(
     device,
     eval_runner=None,
     run=None,
+    residency=None,
 ) -> dict:
     """Run the paper's full-graph training protocol.
 
@@ -624,13 +688,25 @@ def train(
     ``eval_runner`` the full graph used for validation and test. Each check
     can then also record the training-node metric in both graphs
     (``--train-diagnostics``), which separates a train/test structure shift
-    from under- or overfitting.
+    from under- or overfitting. With ``residency``, only the runner in use
+    keeps its structure on the GPU (``"train"`` or ``"eval"``).
 
     Returns
     -------
     dict
         History, best checkpoint metrics and timings.
     """
+
+    def use(name: str) -> float:
+        # Make one runner resident; return the seconds the swap took.
+        if residency is None:
+            return 0.0
+        start = time.perf_counter()
+        residency.use(name)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        return time.perf_counter() - start
+
     spec = DATASETS[args.dataset]
     inductive = eval_runner is not None and eval_runner is not runner
     eval_runner = eval_runner or runner
@@ -650,6 +726,7 @@ def train(
         else None
     )
     metric = spec["metric"]
+    use("train")
     train_mask = runner.code == 0
     train_count = reduce_sum(train_mask.sum(), distributed).item()
     history, checks = [], []
@@ -665,17 +742,16 @@ def train(
     def phase_peak(reset: bool) -> int:
         # Peak allocated bytes since the last reset; optionally start anew.
         nonlocal peak_overall
-        if device.type != "cuda":
-            return 0
-        peak = torch.cuda.max_memory_allocated(device)
+        peak = gpu_peak(device)
         peak_overall = max(peak_overall, peak)
         if reset:
-            torch.cuda.reset_peak_memory_stats(device)
+            reset_gpu_peak(device)
         return peak
 
     wall_start = time.perf_counter()
     for epoch in range(1, args.max_epochs + 1):
         model.train()
+        swap_seconds = use("train")
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         phase_peak(reset=True)
@@ -704,6 +780,8 @@ def train(
                 "lr": lr,
                 "offloaded_bytes": offload.reset() if offload else 0,
                 "step_peak_bytes": phase_peak(reset=False),
+                "device_used_bytes": device_used(device),
+                "swap_seconds": swap_seconds,
             }
         )
         if run is not None:
@@ -720,6 +798,7 @@ def train(
         model.eval()
         phase_peak(reset=True)
         eval_start = time.perf_counter()
+        swap_seconds = use("eval")
         diagnostics = args.train_diagnostics
         scores = evaluate(
             eval_runner,
@@ -735,13 +814,16 @@ def train(
             "val": val,
             "test": test,
             "eval_seconds": eval_seconds,
+            "swap_seconds": swap_seconds,
             "eval_peak_bytes": phase_peak(reset=False),
+            "device_used_bytes": device_used(device),
         }
         logged = {}
         if diagnostics:
             check["train"] = logged[f"train/{metric}"] = scores[0]
             if inductive:
                 # Same training nodes, evaluated inside the training graph.
+                use("train")
                 (check["train_in_train_graph"],) = evaluate(
                     runner, distributed, metric, num_classes, splits=(0,)
                 )
@@ -1015,6 +1097,8 @@ def model_tag(args) -> str:
 def main() -> None:
     """Entry point."""
     args = parse_args()
+    if args.managed_memory and torch.cuda.is_available():
+        managed.enable()  # before any CUDA allocation
     distributed = args.mode in ("dist", "check")
     if distributed:
         backend = "nccl" if torch.cuda.is_available() else "gloo"
@@ -1107,9 +1191,17 @@ def main() -> None:
         setup_start = time.perf_counter()
         setup_seconds, setup_bytes = 0.0, 0
         phase = "setup"
+        residency = (
+            Residency()
+            if args.park_idle_graph and len(graphs) > 1
+            and device.type == "cuda"
+            else None
+        )  # fmt: skip
+        parked_bytes = {}
         try:
-            runners = {
-                key: make_runner(
+            runners = {}
+            for key, graph in graphs.items():
+                runners[key] = make_runner(
                     args,
                     model,
                     graph,
@@ -1118,18 +1210,13 @@ def main() -> None:
                     dtype,
                     distributed,
                 )
-                for key, graph in graphs.items()
-            }
+                if residency is not None:  # build the next without it
+                    parked_bytes[key] = residency.add(key, runners[key])
             runner = runners.get("train", runners["eval"])
             eval_runner = runners["eval"]
             setup_seconds = time.perf_counter() - setup_start
-            setup_bytes = (
-                torch.cuda.max_memory_allocated(device)
-                if device.type == "cuda"
-                else 0
-            )
-            if device.type == "cuda":
-                torch.cuda.reset_peak_memory_stats(device)
+            setup_bytes = gpu_peak(device)
+            reset_gpu_peak(device)
             phase = "train"
             outcome = train(
                 args,
@@ -1140,6 +1227,7 @@ def main() -> None:
                 device,
                 eval_runner=eval_runner,
                 run=run,
+                residency=residency,
             )
         except torch.cuda.OutOfMemoryError:
             if snapshot is not None:
@@ -1157,9 +1245,7 @@ def main() -> None:
                 "setup_seconds": setup_seconds
                 or time.perf_counter() - setup_start,
                 "setup_peak_gpu_bytes": setup_bytes,
-                "peak_before_oom_bytes": torch.cuda.max_memory_allocated(
-                    device
-                ),
+                "peak_before_oom_bytes": gpu_peak(device),
                 "gpu_total_bytes": torch.cuda.get_device_properties(
                     device
                 ).total_memory,
@@ -1172,12 +1258,7 @@ def main() -> None:
             (out / name).write_text(json.dumps(report, indent=1))
             print(f"OOM during {phase}; wrote {out / name}", flush=True)
             return
-        train_peak = max(
-            outcome.get("peak_bytes", 0),
-            torch.cuda.max_memory_allocated(device)
-            if device.type == "cuda"
-            else 0,
-        )
+        train_peak = max(outcome.get("peak_bytes", 0), gpu_peak(device))
         traffic = runner.plan.traffic.sent if distributed else {}
         local = {
             "rank": me,
@@ -1194,6 +1275,15 @@ def main() -> None:
             "bytes_sent_setup": runner.setup_bytes_sent if distributed else 0,
             "timings": runner.timings,
             "host_feature_bytes": getattr(runner, "host_feature_bytes", 0),
+            "parked_bytes": parked_bytes,
+            "gpu_total_bytes": torch.cuda.get_device_properties(
+                device
+            ).total_memory
+            if device.type == "cuda"
+            else 0,
+            "managed_reserved_bytes": managed.reserved_bytes()
+            if managed.enabled()
+            else 0,
         }
         if distributed:
             gathered = [None] * world
