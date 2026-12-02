@@ -163,6 +163,13 @@ class TorchDistBoundaryOperator:
     product uses the other orientation, so no product copies or re-sorts
     the matrix.
 
+    ``up`` and ``down`` materialise a signal on the other space (``B B^T``
+    goes through the cofaces, which for tetrahedra can be the largest
+    tensor of a model). Both act on every channel separately, so a signal
+    whose intermediate would exceed ``chunk_bytes`` is processed in groups
+    of channels. The number of groups follows from the largest block over
+    all processes, since every group is a separate exchange.
+
     Parameters
     ----------
     rows, cols : torch.Tensor
@@ -184,7 +191,15 @@ class TorchDistBoundaryOperator:
         Communication log.
     name : str
         Prefix for log records.
+
+    Attributes
+    ----------
+    chunk_bytes : int
+        Largest intermediate signal ``up`` and ``down`` materialise at once
+        (class-wide; set it before building the operators).
     """
+
+    chunk_bytes = 1 << 30
 
     def __init__(
         self,
@@ -212,6 +227,32 @@ class TorchDistBoundaryOperator:
         self.traffic = traffic
         self.name = name
         self._diagonal = None
+        largest = torch.tensor(self.shape, device=rows.device)
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(largest, op=dist.ReduceOp.MAX)
+        self.largest_shape = tuple(int(size) for size in largest)
+
+    def _channel_groups(self, x: torch.Tensor, rows: int) -> list:
+        """Split ``x`` into channel groups whose ``rows``-row signal fits.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Signal.
+        rows : int
+            Rows of the largest intermediate, over all processes.
+
+        Returns
+        -------
+        list[torch.Tensor]
+            ``[x]``, or contiguous column groups.
+        """
+        width = x.size(1)
+        groups = -(-rows * width * x.element_size() // self.chunk_bytes)
+        groups = min(max(groups, 1), max(width, 1))
+        if groups == 1:
+            return [x]
+        return [group.contiguous() for group in x.tensor_split(groups, dim=1)]
 
     @property
     def num_cofaces(self) -> int:
@@ -357,7 +398,10 @@ class TorchDistBoundaryOperator:
         torch.Tensor
             Owned face signal.
         """
-        return self.fold(self.expand(x))
+        groups = self._channel_groups(x, max(self.largest_shape))
+        if len(groups) == 1:
+            return self.fold(self.expand(x))
+        return torch.cat([self.fold(self.expand(g)) for g in groups], dim=1)
 
     def down(self, x: torch.Tensor) -> torch.Tensor:
         r"""Apply :math:`B^\top B` to an owned coface signal.
@@ -372,7 +416,10 @@ class TorchDistBoundaryOperator:
         torch.Tensor
             Owned coface signal.
         """
-        return self.expand(self.fold(x))
+        groups = self._channel_groups(x, self.largest_shape[0])
+        if len(groups) == 1:
+            return self.expand(self.fold(x))
+        return torch.cat([self.expand(self.fold(g)) for g in groups], dim=1)
 
     def up_diagonal(self) -> torch.Tensor:
         r"""Return the diagonal of :math:`BB^\top` on owned faces (cached).

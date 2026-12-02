@@ -43,6 +43,7 @@ from torch_geometric.datasets import (
 )
 
 from topobench.data.utils.split_utils import random_splitting
+from topobench.distributed import managed
 from topobench.distributed.cwn import (
     CWNNodeClassifier,
     build_ring_reference_batch,
@@ -66,12 +67,12 @@ from topobench.distributed.metrics import (
     metric_from_counts,
     metric_value,
 )
-from topobench.distributed import managed
 from topobench.distributed.offload import OffloadActivations
 from topobench.distributed.residency import Residency
 from topobench.distributed.rings import owned_counts
 from topobench.distributed.runtime import (
     DistributedModel,
+    TorchDistBoundaryOperator,
     all_reduce_gradients,
     build_local_plan,
     gather_rows,
@@ -197,6 +198,13 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Keep large activations saved for backward in pinned host "
         "memory during training steps (exact; costs host transfers).",
+    )
+    parser.add_argument(
+        "--operator-chunk-mb",
+        type=float,
+        default=1024,
+        help="Largest intermediate signal a Laplacian product (up/down) "
+        "materialises; wider signals go in groups of channels.",
     )
     parser.add_argument(
         "--managed-memory",
@@ -1105,6 +1113,7 @@ def model_tag(args) -> str:
 def main() -> None:
     """Entry point."""
     args = parse_args()
+    TorchDistBoundaryOperator.chunk_bytes = int(args.operator_chunk_mb * 2**20)
     if args.managed_memory and torch.cuda.is_available():
         managed.enable()  # before any CUDA allocation
     distributed = args.mode in ("dist", "check")

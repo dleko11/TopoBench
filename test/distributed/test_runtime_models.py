@@ -26,6 +26,7 @@ from topobench.distributed.edhnn import (
 from topobench.distributed.halo import canonical_edges, partition_nodes
 from topobench.distributed.runtime import (
     DistributedModel,
+    TorchDistBoundaryOperator,
     all_reduce_gradients,
     build_local_plan,
     gather_rows,
@@ -90,7 +91,7 @@ def _setup(model_name, encoder_first, x, edge_index, y):
     return model, batch, plan_args
 
 
-def _worker(rank, port, model_name, encoder_first, queue):
+def _worker(rank, port, model_name, encoder_first, queue, chunk_bytes=None):
     dist.init_process_group(
         "gloo",
         init_method=f"tcp://127.0.0.1:{port}",
@@ -99,6 +100,8 @@ def _worker(rank, port, model_name, encoder_first, queue):
     )
     try:
         torch.set_num_threads(1)
+        if chunk_bytes is not None:  # split every up/down into channel groups
+            TorchDistBoundaryOperator.chunk_bytes = chunk_bytes
         x, edges, y = _graph()
         edge_index = torch.cat([edges, edges.flip(0)], dim=1)
         part = partition_nodes(
@@ -163,6 +166,25 @@ def test_runtime_matches_full_graph(model_name, encoder_first):
     mp.start_processes(
         _worker,
         args=(_free_port(), model_name, encoder_first, queue),
+        nprocs=WORLD,
+        join=True,
+        start_method="spawn",
+    )
+    logit_gap, grad_gap = queue.get()
+    assert logit_gap < 1e-10, logit_gap
+    assert grad_gap < 1e-10, grad_gap
+
+
+@pytest.mark.parametrize("model_name", ["sccnn", "cwn"])
+def test_channel_groups_match_full_graph(model_name):
+    """A tiny budget splits every ``up``/``down`` into many channel groups;
+    the random parts differ in size, so the processes must agree on the
+    number of groups (one exchange each)."""
+    context = mp.get_context("spawn")
+    queue = context.SimpleQueue()
+    mp.start_processes(
+        _worker,
+        args=(_free_port(), model_name, True, queue, 64),
         nprocs=WORLD,
         join=True,
         start_method="spawn",
