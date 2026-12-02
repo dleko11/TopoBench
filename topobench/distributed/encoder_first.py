@@ -42,6 +42,7 @@ from topobench.distributed.scn import (
     RANKS,
     SCNNodeClassifier,
     hodge_operators,
+    relu_dropout,
     scn_forward,
 )
 
@@ -192,7 +193,7 @@ class EncoderFirst:
                 [per_node, per_node.new_zeros((1, per_node.size(1)))]
             )
         summed = per_node[self.index[rank]].sum(dim=1) * self.scales[rank]
-        return encoder.dropout(encoder.relu(summed + shift))
+        return relu_dropout(summed + shift, encoder.dropout)
 
 
 class EncoderFirstSCN:

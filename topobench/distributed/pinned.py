@@ -17,6 +17,7 @@ with six GPUs copying at once, that cut device-to-host bandwidth from about
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import weakref
@@ -25,10 +26,8 @@ import torch
 
 
 def _unregister(pointer: int) -> None:
-    try:
+    with contextlib.suppress(Exception):  # interpreter shutdown
         torch.cuda.cudart().cudaHostUnregister(pointer)
-    except Exception:  # interpreter shutdown
-        pass
 
 
 def _gpu_sysfs(device: torch.device) -> str | None:
@@ -129,8 +128,11 @@ def gpu_local_cpus(device: torch.device) -> set[int]:
         CPU ids from ``/sys/bus/pci/devices/<bus id>/local_cpulist``.
     """
     path = _gpu_sysfs(device)
+    if not path:
+        return set()
     try:
-        cpulist = open(f"{path}/local_cpulist").read().strip() if path else ""
+        with open(f"{path}/local_cpulist") as handle:
+            cpulist = handle.read().strip()
     except OSError:
         return set()
     cpus = set()

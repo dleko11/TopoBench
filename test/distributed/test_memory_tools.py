@@ -1,6 +1,7 @@
 """GPU memory tools: host parking, activation offload, managed memory.
 
-Each must leave the computation bit-identical. All tests need CUDA.
+Each must leave the computation bit-identical. The parking, offload and
+managed-memory tests need CUDA.
 """
 
 import os
@@ -14,6 +15,7 @@ import torch
 
 from topobench.distributed.offload import OffloadActivations
 from topobench.distributed.residency import HostParking, Residency
+from topobench.distributed.scn import linear_of_concat, relu_dropout
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -41,9 +43,7 @@ def test_parking_round_trip_is_exact():
     weight = holder.model.weight
     parking = HostParking(holder)
     freed = parking.park()
-    assert freed == sum(
-        t.numel() * t.element_size() for t in before.values()
-    )
+    assert freed == sum(t.numel() * t.element_size() for t in before.values())
     assert holder.matrix.device.type == "cpu" and holder.matrix.is_pinned()
     assert holder.alias is holder.matrix
     assert holder.pairs[0][1].device.type == "cpu"  # host tensor untouched
@@ -136,3 +136,53 @@ def test_managed_memory_allocator():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip().endswith("ok")
+
+
+DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("p", [0.0, 0.3])
+def test_relu_dropout_matches_the_modules(device, p):
+    """Same output (same random mask) and gradient, keeping only the output."""
+    dropout = torch.nn.Dropout(p).train()
+    x = torch.randn(300, 16, device=device, dtype=torch.float64)
+    upstream = torch.randn(300, 16, device=device, dtype=torch.float64)
+    results = []
+    for fused in (False, True):
+        torch.manual_seed(0)
+        leaf = x.clone().requires_grad_()
+        out = (
+            relu_dropout(leaf, dropout)
+            if fused
+            else dropout(torch.nn.functional.relu(leaf))
+        )
+        out.backward(upstream)
+        results.append((out.detach(), leaf.grad))
+    assert torch.equal(results[0][0], results[1][0])
+    assert torch.equal(results[0][1], results[1][1])
+    with torch.no_grad():
+        assert torch.equal(
+            relu_dropout(x, dropout.eval()), torch.nn.functional.relu(x)
+        )
+
+
+def test_linear_of_concat_matches_linear():
+    torch.manual_seed(0)
+    linear = torch.nn.Linear(10, 4).double()
+    parts = [torch.randn(50, 6).double(), torch.randn(50, 4).double()]
+    leaves = [part.clone().requires_grad_() for part in parts]
+    expected = linear(torch.cat(leaves, dim=1))
+    expected.sum().backward()
+    grads = [leaf.grad for leaf in leaves] + [linear.weight.grad.clone()]
+    linear.zero_grad()
+    leaves = [part.clone().requires_grad_() for part in parts]
+    out = linear_of_concat(linear, leaves)
+    out.sum().backward()
+    torch.testing.assert_close(out, expected, rtol=0, atol=1e-12)
+    for got, want in zip(
+        [leaf.grad for leaf in leaves] + [linear.weight.grad],
+        grads,
+        strict=True,
+    ):
+        torch.testing.assert_close(got, want, rtol=0, atol=1e-12)

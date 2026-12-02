@@ -33,6 +33,7 @@ from topobench.distributed.scn import (
     RANKS,
     SCNNodeClassifier,
     hodge_operators,
+    relu_dropout,
     scn_forward,
 )
 
@@ -199,7 +200,7 @@ class StreamedSCN:
             for start, end in self._parts(rank)
         ]
         hidden = torch.cat(outputs) + shift
-        return encoder.dropout(encoder.relu(hidden))
+        return relu_dropout(hidden, encoder.dropout)
 
     def __call__(self) -> dict:
         """Run the forward pass.

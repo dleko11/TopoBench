@@ -366,6 +366,85 @@ def hodge_operators(
     )
 
 
+class _ReluDropout(torch.autograd.Function):
+    """``dropout(relu(x))`` that keeps only its output for backward."""
+
+    @staticmethod
+    def forward(ctx, x, p, training):
+        out = torch.nn.functional.dropout(
+            torch.nn.functional.relu(x), p, training
+        )
+        dropped = training and p > 0
+        ctx.scale = (0.0 if p >= 1 else 1.0 / (1.0 - p)) if dropped else 1.0
+        ctx.save_for_backward(out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        (out,) = ctx.saved_tensors
+        if ctx.scale != 1.0:
+            grad = grad * ctx.scale
+        return grad.masked_fill(out <= 0, 0), None, None
+
+
+def relu_dropout(x: torch.Tensor, dropout: torch.nn.Dropout) -> torch.Tensor:
+    """``dropout(relu(x))`` as the encoders compute it, saving less.
+
+    Autograd would keep the ReLU output and the dropout mask, though the
+    gradient only needs the output: it is the incoming gradient times the
+    dropout scale where the output is positive, and zero elsewhere. The
+    mask comes from the same random stream, so the values are unchanged.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        Pre-activation.
+    dropout : torch.nn.Dropout
+        The encoder's dropout module (its ``p`` and training mode apply).
+
+    Returns
+    -------
+    torch.Tensor
+        ``dropout(relu(x))``.
+    """
+    return _ReluDropout.apply(x, dropout.p, dropout.training)
+
+
+def linear_of_concat(
+    linear: torch.nn.Linear, parts: list[torch.Tensor]
+) -> torch.Tensor:
+    """``linear(torch.cat(parts, dim=1))`` without the concatenation.
+
+    Each part meets its own slice of the weight, so autograd keeps the
+    parts (usually alive anyway) rather than a concatenated copy.
+
+    Parameters
+    ----------
+    linear : torch.nn.Linear
+        Linear layer whose input is the concatenation.
+    parts : list[torch.Tensor]
+        Column blocks of the input, in order.
+
+    Returns
+    -------
+    torch.Tensor
+        Same values up to rounding.
+    """
+    out, start = None, 0
+    for part in parts:
+        weight = linear.weight[:, start : start + part.size(1)].t()
+        start += part.size(1)
+        if out is None:
+            out = (
+                part @ weight
+                if linear.bias is None
+                else torch.addmm(linear.bias, part, weight)
+            )
+        else:
+            out = torch.addmm(out, part, weight)
+    return out
+
+
 def encode_inputs(model, features, graph_norm, encode=None) -> list:
     """Evaluate the per-rank input encoders on partitioned signals.
 
@@ -392,7 +471,7 @@ def encode_inputs(model, features, graph_norm, encode=None) -> list:
         else:
             encoder = getattr(model.feature_encoder, f"encoder_{rank}")
             hidden = graph_norm(encoder.BN, features[rank], rank)
-            hidden = encoder.dropout(encoder.relu(encoder.linear(hidden)))
+            hidden = relu_dropout(encoder.linear(hidden), encoder.dropout)
         encoded.append(hidden)
     return encoded
 
@@ -434,8 +513,8 @@ def wrap_and_read_out(model, x, encoded, boundary, stages) -> dict:
             raise NotImplementedError("Only plain sum convolutions.")
         aggregated = boundary[rank].fold(torch.mm(x[rank], conv.weight))
         aggregated = getattr(readout, f"ln_{rank}")(aggregated)
-        x[rank - 1] = getattr(readout, f"projector_{rank}")(
-            torch.cat([aggregated, x[rank - 1]], dim=1)
+        x[rank - 1] = linear_of_concat(
+            getattr(readout, f"projector_{rank}"), [aggregated, x[rank - 1]]
         )
     if len(ranks) > 1:
         stages["readout/x_1"] = x[1]

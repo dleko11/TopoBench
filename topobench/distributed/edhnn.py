@@ -21,6 +21,7 @@ import torch
 import torch_scatter
 from torch_geometric.data import Data
 
+from topobench.distributed.scn import relu_dropout
 from topobench.nn.backbones.hypergraph.edgnn import EDGNN, customMLP
 from topobench.nn.encoders.all_cell_encoder import AllCellFeatureEncoder
 from topobench.nn.readouts.propagate_signal_down import PropagateSignalDown
@@ -205,7 +206,7 @@ def edhnn_forward(model, features, exchange, graph_norm, encode=None) -> dict:
     else:
         encoder = model.feature_encoder.encoder_0
         x0 = graph_norm(encoder.BN, features[0], 0)
-        x0 = encoder.dropout(encoder.relu(encoder.linear(x0)))
+        x0 = relu_dropout(encoder.linear(x0), encoder.dropout)
     stages = {"encoder/x_0": x0}
     x = x0
     for index in range(network.nlayer):

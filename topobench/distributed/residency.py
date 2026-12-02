@@ -28,7 +28,7 @@ _OWNED_MODULES = ("topobench", "__main__", "scripts")
 
 
 def _walk_into(value) -> bool:
-    if isinstance(value, torch.nn.Module) or isinstance(value, type):
+    if isinstance(value, (torch.nn.Module, type)):
         return False
     module = type(value).__module__ or ""
     return hasattr(value, "__dict__") and module.startswith(_OWNED_MODULES)
