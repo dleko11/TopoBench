@@ -243,7 +243,9 @@ def cwn_forward(
         x_bnd = F.elu(boundary[1].expand(x_0 @ second.conv_0_to_1.weight))
         x_1 = layer.update_fn(layer.aggregate_fn(x_up + x_cob, x_bnd), x_1)
         stages[f"layer{index}/x_1"] = x_1
-    return wrap_and_read_out(model, [x_0, x_1, x_2], encoded, boundary, stages)
+    x = [x_0, x_1, x_2]
+    del x_0, x_1, x_2  # the readout releases each entry once used
+    return wrap_and_read_out(model, x, encoded, boundary, stages)
 
 
 def cwn_reference_stages(model: CWNNodeClassifier, batch: Data) -> dict:

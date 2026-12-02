@@ -506,7 +506,8 @@ def wrap_and_read_out(model, x, encoded, boundary, stages) -> dict:
     model : torch.nn.Module
         Model with ``backbone`` (a TopoBench wrapper) and ``readout``.
     x : list[torch.Tensor]
-        Backbone outputs per rank.
+        Backbone outputs per rank; its entries are replaced as the wrapper
+        and readout go, so each signal is released once used.
     encoded : list[torch.Tensor]
         Encoder outputs per rank (the residual inputs); each entry is
         released (set to ``None``) once its residual is added.
@@ -522,7 +523,6 @@ def wrap_and_read_out(model, x, encoded, boundary, stages) -> dict:
     """
     wrapper = model.backbone
     ranks = list(wrapper.dimensions)
-    x = list(x)
     if wrapper.residual_connections:
         for rank in ranks:
             x[rank] = getattr(wrapper, f"ln_{rank}")(x[rank] + encoded[rank])

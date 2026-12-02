@@ -339,9 +339,26 @@ def _layer_forward(layer, x_all, laplacians, boundary, groups=1):
             )
             for out, value, cols in zip(y, part, columns, strict=True):
                 out[:, cols] = value
+    return tuple(_update(layer, value) for value in y)
+
+
+_IN_PLACE_UPDATES = {
+    "sigmoid": torch.sigmoid_,
+    "relu": torch.relu_,
+    "leaky_relu": torch.nn.functional.leaky_relu_,
+}
+
+
+def _update(layer, value: torch.Tensor) -> torch.Tensor:
+    """``layer.update(value)``, in place where autograd allows it.
+
+    The layer's nonlinearities need only their output for backward, and
+    ``value`` is a fresh sum, so overwriting it saves a full-size copy.
+    """
     if layer.update_func is None:
-        return tuple(y)
-    return tuple(layer.update(value) for value in y)
+        return value
+    in_place = _IN_PLACE_UPDATES.get(layer.update_func)
+    return layer.update(value) if in_place is None else in_place(value)
 
 
 def _filter_sums(order, x_all, weights, laplacians, boundary):
@@ -516,7 +533,8 @@ def sccnn_forward(
         x = _layer_forward(layer, x, laplacians, boundary, groups)
         for rank in RANKS:
             stages[f"layer{index}/x_{rank}"] = x[rank]
-    return wrap_and_read_out(model, list(x), encoded, boundary, stages)
+    x = list(x)  # the readout replaces each entry once it is used
+    return wrap_and_read_out(model, x, encoded, boundary, stages)
 
 
 def sccnn_reference_stages(model: SCCNNNodeClassifier, batch: Data) -> dict:
