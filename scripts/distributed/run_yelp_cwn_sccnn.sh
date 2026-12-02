@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # CWN (rings up to length 3) and SCCNN (clique complex with tetrahedra) on
-# Yelp (inductive), meant for 6 x A100-80GB, everything encoder-first.
+# Yelp (inductive), on 6 A100s (SCCNN fits 40 GB since 8ce59e5), everything
+# encoder-first.
 # Final runs and searches are logged to wandb (topobench-scalability /
 # partition-before-lift).
 #
@@ -14,6 +15,9 @@
 #    and 10-pass ensemble): seed 0 of each model first (builds its
 #    cluster cache), then seeds 1-4, one run per GPU.
 #
+# PROBE=0 skips step 1 (every model in MODELS is taken to fit), and
+# CTNN_MODELS="" skips step 3.
+#
 #   PY=... TORCHRUN=... DATA_DIR=... bash scripts/distributed/run_yelp_cwn_sccnn.sh
 set -u
 cd "$(dirname "$0")/../.."
@@ -22,10 +26,11 @@ PY="${PY:-python}"
 TORCHRUN="${TORCHRUN:-torchrun}"
 DATA_DIR="${DATA_DIR:-datasets}"
 NPROC="${NPROC:-6}"
+PROBE="${PROBE:-1}"
 MODELS="${MODELS:-cwn sccnn}"
 # Cluster-TNN reruns only where an exact run exists (SCCNN with tetrahedra
 # does not fit 6 x A100-80GB).
-CTNN_MODELS="${CTNN_MODELS:-cwn}"
+CTNN_MODELS="${CTNN_MODELS-cwn}"
 OUT="${OUT:-logs/distributed/yelp_cwn_sccnn}"
 PROJECT="${WANDB_PROJECT:-partition-before-lift}"
 ENTITY="${WANDB_ENTITY:-topobench-scalability}"
@@ -89,12 +94,17 @@ EOF
 # --- 1. Probe -----------------------------------------------------------------
 check=(--lr 0.001 --seed 42 --max-epochs 2 --val-every 1 --patience 5)
 FITS=""
-for model in $MODELS; do
-    if ours "$model" "" "yelp_${model}_probe_P${NPROC}" "$NPROC" "${check[@]}"; then
-        FITS="$FITS $model"
-    fi
-done
-ours cwn "" yelp_cwn_probe_P1 1 "${check[@]}"
+if [[ "$PROBE" == 1 ]]; then
+    for model in $MODELS; do
+        if ours "$model" "" "yelp_${model}_probe_P${NPROC}" "$NPROC" \
+            "${check[@]}"; then
+            FITS="$FITS $model"
+        fi
+    done
+    ours cwn "" yelp_cwn_probe_P1 1 "${check[@]}"
+else
+    FITS="$MODELS"
+fi
 log "fits on $NPROC GPUs:$FITS"
 
 # --- 2. Our exact runs ----------------------------------------------------------
