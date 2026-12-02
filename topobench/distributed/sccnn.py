@@ -26,6 +26,7 @@ from topobench.distributed.operators import (
 )
 from topobench.distributed.scn import (
     RANKS,
+    Stages,
     batch_vectors,
     encode_inputs,
     wrap_and_read_out,
@@ -214,11 +215,18 @@ def clique_reference_cells(batch: Data) -> list[torch.Tensor]:
 
 
 def _total(*terms):
-    """Sum of the given tensors, skipping ``None``."""
+    """Sum terms one at a time, in place, skipping ``None``.
+
+    Each term is a callable returning a fresh tensor (or ``None``) and is
+    evaluated only once the previous ones are summed, so at most one term
+    is alive beside the running sum. Adding in place is safe under
+    autograd: no operation here keeps its output for backward.
+    """
     total = None
     for term in terms:
-        if term is not None:
-            total = term if total is None else total + term
+        value = term()
+        if value is not None:
+            total = value if total is None else total.add_(value)
     return total
 
 
@@ -235,7 +243,7 @@ def _power_series(operator, order, term):
     order : int
         Highest power ``P``.
     term : callable
-        ``term(p)`` returning ``t_p``, evaluated from ``p = P`` down.
+        ``term(p)`` returning a fresh ``t_p``, evaluated from ``p = P`` down.
 
     Returns
     -------
@@ -246,12 +254,12 @@ def _power_series(operator, order, term):
         return None
     total = None
     for power in range(order, 0, -1):
-        total = _total(term(power), total)
-        total = operator(total)
+        signal = term(power)
+        total = operator(signal if total is None else signal.add_(total))
     return total
 
 
-def _layer_forward(layer, x_all, laplacians, boundary):
+def _layer_forward(layer, x_all, laplacians, boundary, groups=1):
     r"""``SCCNNLayer.forward`` with every incidence product exchanged.
 
     TopoBench stacks the filtered signals of each rank (``x_1_all`` holds
@@ -267,6 +275,11 @@ def _layer_forward(layer, x_all, laplacians, boundary):
     gradients, since the sparse products keep nothing. This uses fewer
     sparse products than the stacked form, and the result is the same up
     to rounding.
+
+    Every output channel depends on its own weight columns only, so the
+    layer can run in ``groups`` groups of output channels: its temporary
+    signals then have the group's width, at the cost of one exchange per
+    group and operator.
 
     Slot order (``P`` is ``conv_order``, ``p = 1..P``), as in TopoBench:
 
@@ -291,15 +304,68 @@ def _layer_forward(layer, x_all, laplacians, boundary):
     boundary : dict
         Boundary operators for ranks 1 and 2 (``fold`` = ``B x``,
         ``expand`` = ``B^T x``).
+    groups : int, optional
+        Output-channel groups (the same on every process).
 
     Returns
     -------
     tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         Updated states.
     """
+    weights = (layer.weight_0, layer.weight_1, layer.weight_2)
+    order = layer.conv_order
+    groups = min(max(groups, 1), *(w.size(1) for w in weights))
+    if groups == 1:
+        y = _filter_sums(order, x_all, weights, laplacians, boundary)
+    else:
+        y = [
+            x.new_empty(x.size(0), w.size(1))
+            for x, w in zip(x_all, weights, strict=True)
+        ]
+        for group in range(groups):
+            columns = [
+                slice(
+                    group * w.size(1) // groups,
+                    (group + 1) * w.size(1) // groups,
+                )
+                for w in weights
+            ]
+            part = _filter_sums(
+                order,
+                x_all,
+                [w[:, cols] for w, cols in zip(weights, columns, strict=True)],
+                laplacians,
+                boundary,
+            )
+            for out, value, cols in zip(y, part, columns, strict=True):
+                out[:, cols] = value
+    if layer.update_func is None:
+        return tuple(y)
+    return tuple(layer.update(value) for value in y)
+
+
+def _filter_sums(order, x_all, weights, laplacians, boundary):
+    """The three filter sums of one SCCNN layer, before its nonlinearity.
+
+    Parameters
+    ----------
+    order : int
+        Chebyshev order ``P``.
+    x_all : tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        Node, edge and triangle states.
+    weights : sequence of torch.Tensor
+        ``weight_0``, ``weight_1``, ``weight_2`` or the same output columns
+        of each.
+    laplacians, boundary
+        As for ``_layer_forward``.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ``y_0``, ``y_1``, ``y_2``.
+    """
     x_0, x_1, x_2 = x_all
     l_0, l_down_1, l_up_1, l_down_2, l_up_2 = laplacians
-    order = layer.conv_order
     fold_1, expand_1 = boundary[1].fold, boundary[1].expand
     fold_2, expand_2 = boundary[2].fold, boundary[2].expand
 
@@ -310,59 +376,97 @@ def _layer_forward(layer, x_all, laplacians, boundary):
             matrix = matrix + weight[:, :, slot]
         return x @ matrix
 
-    w = layer.weight_0
+    w_0, w_1, w_2 = weights
     y_0 = _total(
-        mix(x_0, w, 0),
-        fold_1(mix(x_1, w, order + 1)),
-        _power_series(
+        lambda: mix(x_0, w_0, 0),
+        lambda: fold_1(mix(x_1, w_0, order + 1)),
+        lambda: _power_series(
             l_0,
             order,
-            lambda p: mix(x_0, w, p) + fold_1(mix(x_1, w, order + 1 + p)),
+            lambda p: _total(
+                lambda: mix(x_0, w_0, p),
+                lambda: fold_1(mix(x_1, w_0, order + 1 + p)),
+            ),
         ),
     )
 
-    w = layer.weight_1
     own, top = 1 + 2 * order, 2 + 4 * order  # first x_1 and x_2 slots
     y_1 = _total(
-        expand_1(mix(x_0, w, 0)),
-        mix(x_1, w, own),
-        fold_2(mix(x_2, w, top)),
-        _power_series(
+        lambda: expand_1(mix(x_0, w_1, 0)),
+        lambda: mix(x_1, w_1, own),
+        lambda: fold_2(mix(x_2, w_1, top)),
+        lambda: _power_series(
             l_down_1,
             order,
             lambda p: _total(
-                expand_1(mix(x_0, w, p)),
-                mix(x_1, w, own + p, own + order + p),
-                fold_2(mix(x_2, w, top + p)),
+                lambda: expand_1(mix(x_0, w_1, p)),
+                lambda: mix(x_1, w_1, own + p, own + order + p),
+                lambda: fold_2(mix(x_2, w_1, top + p)),
             ),
         ),
-        _power_series(
+        lambda: _power_series(
             l_up_1,
             order,
-            lambda p: expand_1(mix(x_0, w, order + p))
-            + fold_2(mix(x_2, w, top + order + p)),
+            lambda p: _total(
+                lambda: expand_1(mix(x_0, w_1, order + p)),
+                lambda: fold_2(mix(x_2, w_1, top + order + p)),
+            ),
         ),
     )
 
-    w = layer.weight_2
-    own = 1 + 2 * order  # first x_2 slot
+    own_2 = 1 + 2 * order  # first x_2 slot of weight_2
     y_2 = _total(
-        expand_2(mix(x_1, w, 0)),
-        mix(x_2, w, own),
-        _power_series(l_down_2, order, lambda p: mix(x_2, w, own + p)),
-        _power_series(
+        lambda: expand_2(mix(x_1, w_2, 0)),
+        lambda: mix(x_2, w_2, own_2),
+        lambda: _power_series(
+            l_down_2, order, lambda p: mix(x_2, w_2, own_2 + p)
+        ),
+        lambda: _power_series(
             l_up_2,
             order,
-            lambda p: expand_2(mix(x_1, w, p, order + p))
-            + mix(x_2, w, own + order + p),
+            lambda p: _total(
+                lambda: expand_2(mix(x_1, w_2, p, order + p)),
+                lambda: mix(x_2, w_2, own_2 + order + p),
+            ),
         ),
     )
-    if layer.update_func is None:
-        return y_0, y_1, y_2
-    return layer.update(y_0), layer.update(y_1), layer.update(y_2)
+    return y_0, y_1, y_2
 
 
-def sccnn_forward(model, features, boundary, graph_norm, encode=None) -> dict:
+def output_groups(boundary: dict, width: int, element_size: int) -> int:
+    """Output-channel groups that keep a layer's signals within budget.
+
+    Uses the boundary operators' ``chunk_bytes`` and their largest blocks
+    over all processes, so every process gets the same count (one group
+    when the operators have no budget, as the in-process simulation).
+
+    Parameters
+    ----------
+    boundary : dict
+        Boundary operators of ranks 1 and 2 at least.
+    width : int
+        Output channels of the layer.
+    element_size : int
+        Bytes per value.
+
+    Returns
+    -------
+    int
+        Number of groups, at least 1.
+    """
+    budget = getattr(boundary[1], "chunk_bytes", None)
+    shapes = [
+        getattr(boundary[rank], "largest_shape", None) for rank in (1, 2)
+    ]
+    if not budget or any(shape is None for shape in shapes):
+        return 1
+    rows = max(max(shape) for shape in shapes)
+    return max(1, -(-rows * width * element_size // budget))
+
+
+def sccnn_forward(
+    model, features, boundary, graph_norm, encode=None, keep_stages=True
+) -> dict:
     """Run SCCNN's encoder, layers, wrapper and readout on partitioned signals.
 
     Parameters
@@ -377,6 +481,9 @@ def sccnn_forward(model, features, boundary, graph_norm, encode=None) -> dict:
         ``graph_norm(norm_module, x, rank)`` with whole-graph statistics.
     encode : callable, optional
         ``encode(rank)`` returning the encoder output for that rank.
+    keep_stages : bool, optional
+        Return every stage; otherwise only ``logits``, so intermediate
+        signals are released as soon as the forward pass is done with them.
 
     Returns
     -------
@@ -387,7 +494,9 @@ def sccnn_forward(model, features, boundary, graph_norm, encode=None) -> dict:
     if network.layers and network.layers[0].aggr_norm:
         raise NotImplementedError("aggr_norm is not supported.")
     encoded = encode_inputs(model, features, graph_norm, encode)
-    stages = {f"encoder/x_{rank}": encoded[rank] for rank in RANKS}
+    stages = Stages(keep_stages)
+    for rank in RANKS:
+        stages[f"encoder/x_{rank}"] = encoded[rank]
     x = (
         network.in_linear_0(encoded[0]),
         network.in_linear_1(encoded[1]),
@@ -401,7 +510,10 @@ def sccnn_forward(model, features, boundary, graph_norm, encode=None) -> dict:
         boundary[3].up if 3 in boundary else zero_operator,
     )
     for index, layer in enumerate(network.layers):
-        x = _layer_forward(layer, x, laplacians, boundary)
+        width = max(layer.weight_0.size(1), layer.weight_1.size(1))
+        width = max(width, layer.weight_2.size(1))
+        groups = output_groups(boundary, width, x[0].element_size())
+        x = _layer_forward(layer, x, laplacians, boundary, groups)
         for rank in RANKS:
             stages[f"layer{index}/x_{rank}"] = x[rank]
     return wrap_and_read_out(model, list(x), encoded, boundary, stages)

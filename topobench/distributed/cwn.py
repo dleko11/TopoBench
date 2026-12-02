@@ -27,6 +27,7 @@ from topobench.distributed.operators import (
 )
 from topobench.distributed.scn import (
     RANKS,
+    Stages,
     batch_vectors,
     encode_inputs,
     wrap_and_read_out,
@@ -195,7 +196,9 @@ def ring_reference_cells(batch: Data) -> list[torch.Tensor]:
     ]
 
 
-def cwn_forward(model, features, boundary, graph_norm, encode=None) -> dict:
+def cwn_forward(
+    model, features, boundary, graph_norm, encode=None, keep_stages=True
+) -> dict:
     """Run CWN's encoder, layers, wrapper and readout on partitioned signals.
 
     Parameters
@@ -211,6 +214,8 @@ def cwn_forward(model, features, boundary, graph_norm, encode=None) -> dict:
         ``graph_norm(norm_module, x, rank)`` with whole-graph statistics.
     encode : callable, optional
         ``encode(rank)`` returning the encoder output for that rank.
+    keep_stages : bool, optional
+        Return every stage; otherwise only ``logits``.
 
     Returns
     -------
@@ -218,7 +223,9 @@ def cwn_forward(model, features, boundary, graph_norm, encode=None) -> dict:
         Stage name to tensor.
     """
     encoded = encode_inputs(model, features, graph_norm, encode)
-    stages = {f"encoder/x_{rank}": encoded[rank] for rank in RANKS}
+    stages = Stages(keep_stages)
+    for rank in RANKS:
+        stages[f"encoder/x_{rank}"] = encoded[rank]
     network = model.backbone.backbone
     x_0 = F.elu(network.proj_0(encoded[0]))
     x_1 = F.elu(network.proj_1(encoded[1]))

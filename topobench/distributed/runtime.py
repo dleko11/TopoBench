@@ -232,8 +232,11 @@ class TorchDistBoundaryOperator:
             dist.all_reduce(largest, op=dist.ReduceOp.MAX)
         self.largest_shape = tuple(int(size) for size in largest)
 
-    def _channel_groups(self, x: torch.Tensor, rows: int) -> list:
-        """Split ``x`` into channel groups whose ``rows``-row signal fits.
+    def _by_groups(self, x: torch.Tensor, rows: int, apply) -> torch.Tensor:
+        """Apply a channel-wise operator to groups of ``x``'s channels.
+
+        Each group's result is written into one output tensor, so only one
+        group's intermediate exists at a time.
 
         Parameters
         ----------
@@ -241,18 +244,27 @@ class TorchDistBoundaryOperator:
             Signal.
         rows : int
             Rows of the largest intermediate, over all processes.
+        apply : callable
+            The operator, acting on each column separately.
 
         Returns
         -------
-        list[torch.Tensor]
-            ``[x]``, or contiguous column groups.
+        torch.Tensor
+            ``apply(x)``.
         """
         width = x.size(1)
         groups = -(-rows * width * x.element_size() // self.chunk_bytes)
         groups = min(max(groups, 1), max(width, 1))
         if groups == 1:
-            return [x]
-        return [group.contiguous() for group in x.tensor_split(groups, dim=1)]
+            return apply(x)
+        out, start = None, 0
+        for group in x.tensor_split(groups, dim=1):
+            value = apply(group.contiguous())
+            if out is None:
+                out = value.new_empty((value.size(0), width))
+            out[:, start : start + group.size(1)] = value
+            start += group.size(1)
+        return out
 
     @property
     def num_cofaces(self) -> int:
@@ -398,10 +410,9 @@ class TorchDistBoundaryOperator:
         torch.Tensor
             Owned face signal.
         """
-        groups = self._channel_groups(x, max(self.largest_shape))
-        if len(groups) == 1:
-            return self.fold(self.expand(x))
-        return torch.cat([self.fold(self.expand(g)) for g in groups], dim=1)
+        return self._by_groups(
+            x, max(self.largest_shape), lambda g: self.fold(self.expand(g))
+        )
 
     def down(self, x: torch.Tensor) -> torch.Tensor:
         r"""Apply :math:`B^\top B` to an owned coface signal.
@@ -416,10 +427,9 @@ class TorchDistBoundaryOperator:
         torch.Tensor
             Owned coface signal.
         """
-        groups = self._channel_groups(x, self.largest_shape[0])
-        if len(groups) == 1:
-            return self.expand(self.fold(x))
-        return torch.cat([self.expand(self.fold(g)) for g in groups], dim=1)
+        return self._by_groups(
+            x, self.largest_shape[0], lambda g: self.expand(self.fold(g))
+        )
 
     def up_diagonal(self) -> torch.Tensor:
         r"""Return the diagonal of :math:`BB^\top` on owned faces (cached).
@@ -626,6 +636,10 @@ class DistributedModel:
         Which backbone ``model`` carries. SCCNN uses ``B_3`` (tetrahedra)
         when the plan has rank 3; no model reads features above rank 2, and
         EDHNN reads node features only.
+    keep_stages : bool, optional
+        Return every stage output; otherwise only ``logits``, which lets
+        each intermediate signal go as soon as the forward pass is done with
+        it (most of them are kept for backward anyway when training).
     """
 
     def __init__(
@@ -638,8 +652,10 @@ class DistributedModel:
         dtype: torch.dtype,
         encoder_first: bool = False,
         architecture: str = "scn",
+        keep_stages: bool = True,
     ) -> None:
         self.model = model
+        self.keep_stages = keep_stages
         self.plan = plan
         self.architecture = architecture
         self.encoder = None
@@ -700,6 +716,7 @@ class DistributedModel:
                 self.plan.boundary[1],
                 self._graph_norm,
                 encode=encode,
+                keep_stages=self.keep_stages,
             )
         if self.architecture == "sccnn":
             from topobench.distributed.sccnn import sccnn_forward
@@ -710,6 +727,7 @@ class DistributedModel:
                 self.plan.boundary,
                 self._graph_norm,
                 encode=encode,
+                keep_stages=self.keep_stages,
             )
         if self.architecture == "cwn":
             from topobench.distributed.cwn import cwn_forward
@@ -720,6 +738,7 @@ class DistributedModel:
                 self.plan.boundary,
                 self._graph_norm,
                 encode=encode,
+                keep_stages=self.keep_stages,
             )
         return scn_forward(
             self.model,
@@ -728,6 +747,7 @@ class DistributedModel:
             self.operators,
             self._graph_norm,
             encode=encode,
+            keep_stages=self.keep_stages,
         )
 
 

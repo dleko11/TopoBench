@@ -123,6 +123,7 @@ def _worker(rank, port, model_name, encoder_first, queue, chunk_bytes=None):
             torch.float64,
             encoder_first=encoder_first,
             architecture=model_name,
+            keep_stages=chunk_bytes is None,
         )
         nodes = plan.shard.core
         logits = runner()["logits"]

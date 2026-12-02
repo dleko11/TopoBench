@@ -125,3 +125,32 @@ def test_distributed_sccnn_gradients_match_full_graph(model_args):
         if expected[name] is None:
             continue
         assert (parameter.grad - expected[name]).abs().max() < 1e-10, name
+
+
+@pytest.mark.parametrize("model_args", [{}, {"conv_order": 2}])
+def test_output_channel_groups_match_one_group(monkeypatch, model_args):
+    """The layer in 4 groups of output channels: same output and gradients."""
+    import topobench.distributed.sccnn as sccnn
+
+    x, edge_index, y, model, batch = setup(3, seed=1, **model_args)
+    model.train()
+    part = partition_nodes(edge_index, x.size(0), 3, method="metis")
+    plan = build_halo_plan(edge_index, x.size(0), part, 3)
+    features = [f.double() for f in lift_input_features(plan, x, ranks=RANKS)]
+    nodes = plan.cells(0)[:, 0]
+    results = []
+    for groups in (1, 4):
+        monkeypatch.setattr(sccnn, "output_groups", lambda *a, g=groups: g)
+        model.zero_grad()
+        stages = sccnn_distributed_stages(
+            model, plan, features, CommLog(), grad=True
+        )
+        loss = torch.nn.functional.cross_entropy(stages["logits"], y[nodes])
+        loss.backward()
+        grads = {n: p.grad.clone() for n, p in model.named_parameters()}
+        results.append(({k: v.detach() for k, v in stages.items()}, grads))
+    (stages_1, grads_1), (stages_4, grads_4) = results
+    for name, value in stages_1.items():
+        assert (stages_4[name] - value).abs().max() < 1e-12, name
+    for name, grad in grads_1.items():
+        assert (grads_4[name] - grad).abs().max() < 1e-12, name

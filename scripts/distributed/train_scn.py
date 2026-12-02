@@ -490,6 +490,7 @@ class Distributed:
             dtype,
             encoder_first=encoder_first,
             architecture=architecture,
+            keep_stages=False,  # only the logits are read
         )
         key = (
             "encoder_setup_seconds"

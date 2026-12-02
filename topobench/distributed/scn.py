@@ -366,6 +366,28 @@ def hodge_operators(
     )
 
 
+class Stages(dict):
+    """Stage outputs by name; with ``keep=False`` only ``logits`` is stored.
+
+    The distributed forwards record every stage for the equivalence checks.
+    Training and evaluation read only the logits, and holding the rest would
+    keep each intermediate signal alive until the forward pass returns.
+
+    Parameters
+    ----------
+    keep : bool, optional
+        Store every stage.
+    """
+
+    def __init__(self, keep: bool = True) -> None:
+        super().__init__()
+        self.keep = keep
+
+    def __setitem__(self, name, value) -> None:
+        if self.keep or name == "logits":
+            super().__setitem__(name, value)
+
+
 class _ReluDropout(torch.autograd.Function):
     """``dropout(relu(x))`` that keeps only its output for backward."""
 
@@ -486,7 +508,8 @@ def wrap_and_read_out(model, x, encoded, boundary, stages) -> dict:
     x : list[torch.Tensor]
         Backbone outputs per rank.
     encoded : list[torch.Tensor]
-        Encoder outputs per rank (the residual inputs).
+        Encoder outputs per rank (the residual inputs); each entry is
+        released (set to ``None``) once its residual is added.
     boundary : dict
         Boundary operators for ranks 1 and 2, providing ``fold``.
     stages : dict
@@ -503,6 +526,7 @@ def wrap_and_read_out(model, x, encoded, boundary, stages) -> dict:
     if wrapper.residual_connections:
         for rank in ranks:
             x[rank] = getattr(wrapper, f"ln_{rank}")(x[rank] + encoded[rank])
+            encoded[rank] = None
     for rank in ranks:
         stages[f"backbone/x_{rank}"] = x[rank]
 
@@ -530,6 +554,7 @@ def scn_forward(
     operators: tuple,
     graph_norm,
     encode=None,
+    keep_stages=True,
 ) -> dict:
     """Run SCN's encoder, layers, wrapper and readout on partitioned signals.
 
@@ -552,6 +577,8 @@ def scn_forward(
     encode : callable, optional
         ``encode(rank)`` returning the encoder output for that rank, in
         place of GraphNorm, Linear, ReLU and dropout on ``features``.
+    keep_stages : bool, optional
+        Return every stage; otherwise only ``logits``.
 
     Returns
     -------
@@ -559,7 +586,9 @@ def scn_forward(
         Stage name to tensor.
     """
     encoded = encode_inputs(model, features, graph_norm, encode)
-    stages = {f"encoder/x_{rank}": encoded[rank] for rank in RANKS}
+    stages = Stages(keep_stages)
+    for rank in RANKS:
+        stages[f"encoder/x_{rank}"] = encoded[rank]
     x = list(encoded)
     for index, layer in enumerate(model.backbone.backbone.layers):
         x = list(layer(*x, operators))
