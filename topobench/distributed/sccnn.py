@@ -213,13 +213,77 @@ def clique_reference_cells(batch: Data) -> list[torch.Tensor]:
     return cells
 
 
+def _total(*terms):
+    """Sum of the given tensors, skipping ``None``."""
+    total = None
+    for term in terms:
+        if term is not None:
+            total = term if total is None else total + term
+    return total
+
+
+def _power_series(operator, order, term):
+    r"""Compute :math:`\sum_{p=1}^{P} A^p t_p` by Horner's scheme.
+
+    ``A (t_1 + A (t_2 + \dots + A t_P))`` applies ``A`` ``P`` times, however
+    many signals the ``t_p`` collect.
+
+    Parameters
+    ----------
+    operator : callable
+        The operator ``A``; ``zero_operator`` makes the sum vanish.
+    order : int
+        Highest power ``P``.
+    term : callable
+        ``term(p)`` returning ``t_p``, evaluated from ``p = P`` down.
+
+    Returns
+    -------
+    torch.Tensor or None
+        The sum, or ``None`` for the zero operator.
+    """
+    if operator is zero_operator:
+        return None
+    total = None
+    for power in range(order, 0, -1):
+        total = _total(term(power), total)
+        total = operator(total)
+    return total
+
+
 def _layer_forward(layer, x_all, laplacians, boundary):
-    """``SCCNNLayer.forward`` with every incidence product exchanged.
+    r"""``SCCNNLayer.forward`` with every incidence product exchanged.
+
+    TopoBench stacks the filtered signals of each rank (``x_1_all`` holds
+    ``B_1^T x_0``, ``L_{down,1} B_1^T x_0``, ..., ``x_1``, ...) and mixes
+    the stack with one weight slice per slot,
+    ``einsum("nik,iok->no", stack, weight)``. Every slot is a linear
+    operator ``A`` (a product of incidences and Laplacians) applied to one of
+    the layer inputs ``z``, so its contribution ``A(z) W_k`` equals
+    ``A(z W_k)``. Here the weights are applied first: the filtered signals
+    are never stacked or kept, the slots behind the same Laplacian power
+    share its applications (Horner's scheme, which also merges TopoBench's
+    duplicated slots), and autograd keeps only the inputs for the weight
+    gradients, since the sparse products keep nothing. This uses fewer
+    sparse products than the stacked form, and the result is the same up
+    to rounding.
+
+    Slot order (``P`` is ``conv_order``, ``p = 1..P``), as in TopoBench:
+
+    * ``weight_0``: ``x_0``, ``L_0^p x_0``, ``B_1 x_1``, ``L_0^p B_1 x_1``;
+    * ``weight_1``: ``B_1^T x_0``, ``L_{down,1}^p B_1^T x_0``,
+      ``L_{up,1}^p B_1^T x_0``; ``x_1``, ``L_{down,1}^p x_1`` twice (the
+      "up" filter applies ``L_{down,1}`` too); ``B_2 x_2``,
+      ``L_{down,1}^p B_2 x_2``, ``L_{up,1}^p B_2 x_2``;
+    * ``weight_2``: ``B_2^T x_1``, ``L_{up,2}^p B_2^T x_1`` twice (the
+      ``L_{down,2}`` term is overwritten); ``x_2``, ``L_{down,2}^p x_2``,
+      ``L_{up,2}^p x_2``.
 
     Parameters
     ----------
     layer : SCCNNLayer
-        Trained layer whose weights and Chebyshev filter are reused.
+        Trained layer whose weights are reused (``aggr_norm`` off, so its
+        Chebyshev filter is plain operator powers).
     x_all : tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         Node, edge and triangle states (owned rows).
     laplacians : tuple
@@ -236,52 +300,63 @@ def _layer_forward(layer, x_all, laplacians, boundary):
     x_0, x_1, x_2 = x_all
     l_0, l_down_1, l_up_1, l_down_2, l_up_2 = laplacians
     order = layer.conv_order
-    cheb = layer.chebyshev_conv
+    fold_1, expand_1 = boundary[1].fold, boundary[1].expand
+    fold_2, expand_2 = boundary[2].fold, boundary[2].expand
 
-    x_0_to_0 = torch.cat([x_0.unsqueeze(2), cheb(l_0, order, x_0)], dim=2)
-    x_1_0 = boundary[1].fold(x_1)  # torch.mm(b1, x_1)
-    x_1_to_0 = torch.cat([x_1_0.unsqueeze(2), cheb(l_0, order, x_1_0)], dim=2)
-    x_0_all = torch.cat((x_0_to_0, x_1_to_0), 2)
+    def mix(x, weight, *slots):
+        """``x`` times the sum of the weight's slices for ``slots``."""
+        matrix = weight[:, :, slots[0]]
+        for slot in slots[1:]:
+            matrix = matrix + weight[:, :, slot]
+        return x @ matrix
 
-    x_1_down = cheb(l_down_1, order, x_1)
-    x_1_up = cheb(l_down_1, order, x_1)  # as in TopoBench (not L_up_1)
-    x_1_to_1 = torch.cat((x_1.unsqueeze(2), x_1_down, x_1_up), 2)
-    x_0_1 = boundary[1].expand(x_0)  # torch.mm(b1.T, x_0)
-    x_0_to_1 = torch.cat(
-        [
-            x_0_1.unsqueeze(2),
-            cheb(l_down_1, order, x_0_1),
-            cheb(l_up_1, order, x_0_1),
-        ],
-        dim=2,
-    )
-    x_2_1 = boundary[2].fold(x_2)  # torch.mm(b2, x_2)
-    x_2_to_1 = torch.cat(
-        [
-            x_2_1.unsqueeze(2),
-            cheb(l_down_1, order, x_2_1),
-            cheb(l_up_1, order, x_2_1),
-        ],
-        dim=2,
-    )
-    x_1_all = torch.cat((x_0_to_1, x_1_to_1, x_2_to_1), 2)
-
-    x_2_to_2 = torch.cat(
-        (
-            x_2.unsqueeze(2),
-            cheb(l_down_2, order, x_2),
-            cheb(l_up_2, order, x_2),
+    w = layer.weight_0
+    y_0 = _total(
+        mix(x_0, w, 0),
+        fold_1(mix(x_1, w, order + 1)),
+        _power_series(
+            l_0,
+            order,
+            lambda p: mix(x_0, w, p) + fold_1(mix(x_1, w, order + 1 + p)),
         ),
-        2,
     )
-    x_1_2 = boundary[2].expand(x_1)  # torch.mm(b2.T, x_1)
-    x_1_2_up = cheb(l_up_2, order, x_1_2)  # the L_down_2 term is overwritten
-    x_1_to_2 = torch.cat([x_1_2.unsqueeze(2), x_1_2_up, x_1_2_up], dim=2)
-    x_2_all = torch.cat([x_1_to_2, x_2_to_2], dim=2)
 
-    y_0 = torch.einsum("nik,iok->no", x_0_all, layer.weight_0)
-    y_1 = torch.einsum("nik,iok->no", x_1_all, layer.weight_1)
-    y_2 = torch.einsum("nik,iok->no", x_2_all, layer.weight_2)
+    w = layer.weight_1
+    own, top = 1 + 2 * order, 2 + 4 * order  # first x_1 and x_2 slots
+    y_1 = _total(
+        expand_1(mix(x_0, w, 0)),
+        mix(x_1, w, own),
+        fold_2(mix(x_2, w, top)),
+        _power_series(
+            l_down_1,
+            order,
+            lambda p: _total(
+                expand_1(mix(x_0, w, p)),
+                mix(x_1, w, own + p, own + order + p),
+                fold_2(mix(x_2, w, top + p)),
+            ),
+        ),
+        _power_series(
+            l_up_1,
+            order,
+            lambda p: expand_1(mix(x_0, w, order + p))
+            + fold_2(mix(x_2, w, top + order + p)),
+        ),
+    )
+
+    w = layer.weight_2
+    own = 1 + 2 * order  # first x_2 slot
+    y_2 = _total(
+        expand_2(mix(x_1, w, 0)),
+        mix(x_2, w, own),
+        _power_series(l_down_2, order, lambda p: mix(x_2, w, own + p)),
+        _power_series(
+            l_up_2,
+            order,
+            lambda p: expand_2(mix(x_1, w, p, order + p))
+            + mix(x_2, w, own + order + p),
+        ),
+    )
     if layer.update_func is None:
         return y_0, y_1, y_2
     return layer.update(y_0), layer.update(y_1), layer.update(y_2)

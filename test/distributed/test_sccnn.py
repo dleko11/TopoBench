@@ -38,10 +38,10 @@ def dense_graph(num_nodes=30, p=0.3, features=5, seed=0):
     return x, edge_index, y
 
 
-def setup(complex_dim, seed=0):
+def setup(complex_dim, seed=0, **model_args):
     x, edge_index, y = dense_graph(seed=seed)
     torch.manual_seed(seed)
-    model = SCCNNNodeClassifier(x.size(1), 6, 3).double().eval()
+    model = SCCNNNodeClassifier(x.size(1), 6, 3, **model_args).double().eval()
     batch = cast_clique_batch(
         build_clique_reference_batch(x, edge_index, y, complex_dim),
         torch.float64,
@@ -82,8 +82,30 @@ def test_tetrahedra_change_the_output():
     assert (out3 - out2).abs().max() > 1e-6
 
 
-def test_distributed_sccnn_gradients_match_full_graph():
-    x, edge_index, y, model, batch = setup(3, seed=1)
+def test_higher_order_filters_and_layers_match_full_graph():
+    """Second-order filters over two layers (the Horner sums have two terms)."""
+    x, edge_index, y, model, batch = setup(3, conv_order=2, n_layers=2)
+    reference = sccnn_reference_stages(model, batch)
+    part = partition_nodes(edge_index, x.size(0), 3, method="metis")
+    plan = build_halo_plan(edge_index, x.size(0), part, 3)
+    features = [f.double() for f in lift_input_features(plan, x, ranks=RANKS)]
+    stages = sccnn_distributed_stages(model, plan, features, CommLog())
+    alignment = align_cells(
+        [plan.cells(r) for r in range(4)],
+        clique_reference_cells(batch),
+        x.size(0),
+    )
+    assert "layer1/x_2" in stages
+    for name, value in stages.items():
+        rank = 0 if name == "logits" else int(name.rsplit("_", 1)[1])
+        expected = reference[name][alignment[rank]]
+        scale = max(expected.abs().max().item(), 1.0)
+        assert (value - expected).abs().max() < 1e-10 * scale, name
+
+
+@pytest.mark.parametrize("model_args", [{}, {"conv_order": 2, "n_layers": 2}])
+def test_distributed_sccnn_gradients_match_full_graph(model_args):
+    x, edge_index, y, model, batch = setup(3, seed=1, **model_args)
     model.train()
     model.zero_grad()
     full = model(batch.clone())["logits"]
