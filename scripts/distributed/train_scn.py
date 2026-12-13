@@ -108,6 +108,11 @@ DATASETS = {
     "questions": dict(
         train_prop=0.5, metric="auroc", lr=1e-2, wd=1e-4, hidden=128
     ),
+    # Cluster-TNN's tolokers runs use TopoBench's untuned defaults for every
+    # model (tolokers_full / tolokers_partitioning), all on split fold 0.
+    "tolokers": dict(
+        train_prop=0.5, metric="auroc", lr=1e-3, wd=0.0, hidden=128
+    ),
     # No full-graph hyperparameters exist for Physics (full graph did not fit);
     # these are the Cluster-TNN-selected SCN values and its 70% split.
     "coauthor_physics": dict(
