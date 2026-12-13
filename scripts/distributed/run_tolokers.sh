@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Exact full-batch SCN and SCCNN on tolokers (clique complex up to
-# triangles), on 6 A100s, everything encoder-first, logged to wandb
-# (topobench-scalability / partition-before-lift).
+# Exact full-batch SCN, SCCNN (clique complex up to triangles) and CWN (rings
+# up to length 3) on tolokers, on 6 A100s, everything encoder-first, logged to
+# wandb (topobench-scalability / partition-before-lift).
 #
 # Cluster-TNN's tolokers runs (tolokers_partitioning) use TopoBench's untuned
 # defaults for every model (lr 1e-3, weight decay 0, width 128, projection
@@ -34,6 +34,16 @@ export WANDB_CONFIG_DIR="${WANDB_CONFIG_DIR:-$OUT/.wandb_config}"
 export WANDB_CACHE_DIR="${WANDB_CACHE_DIR:-$OUT/.wandb_cache}"
 log() { echo "$(date +%T) $*" >> "$OUT/progress.out"; }
 
+# Clique complex up to triangles; CWN on chordless rings up to length 3 (the
+# same triangles). Cluster-TNN's CWN used a cycle basis (cycles up to length
+# 9), which is not local, so it has no exact counterpart here.
+lifting_flags() {
+    case "$1" in
+        cwn) echo "--ring-length 3" ;;
+        *) echo "--complex-dim 2" ;;
+    esac
+}
+
 # ours MODEL GROUP NAME NPROC ARGS... (empty GROUP: no wandb)
 ours() {
     local model="$1" group="$2" name="$3" nproc="$4"
@@ -45,11 +55,13 @@ ours() {
     fi
     local gpus
     gpus=$(seq -s, 0 $((nproc - 1)))
+    # shellcheck disable=SC2046
     CUDA_VISIBLE_DEVICES="$gpus" \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
         "$TORCHRUN" --nproc_per_node "$nproc" --master_port 29740 \
         scripts/distributed/train_scn.py --mode dist --encoder-first \
-        --model "$model" --complex-dim 2 --dataset tolokers --data-seed 0 \
+        --model "$model" $(lifting_flags "$model") \
+        --dataset tolokers --data-seed 0 \
         --data-dir "$DATA_DIR" --hidden 128 --weight-decay 0 \
         --proj-dropout 0 --lr-step 0 --out "$OUT/${group:-probe}/$name" \
         ${wandb[@]+"${wandb[@]}"} "$@" > "$OUT/logs/$name.log" 2>&1
