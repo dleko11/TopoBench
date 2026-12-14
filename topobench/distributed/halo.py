@@ -442,6 +442,13 @@ class WorkerShard:
     faces : dict, optional
         Precomputed ``(faces, columns)`` per rank, for domains whose cells
         do not list their faces (hyperedges of the hypergraph domain).
+    signs : dict, optional
+        Incidence value of every precomputed face, per rank (default: all
+        ones, i.e. unsigned incidences).
+    adjacency : tuple[torch.Tensor, torch.Tensor], optional
+        An explicit binary edge up-adjacency for the owned edges: neighbour
+        edges as sorted vertex pairs, and the local column of the owned
+        edge each one is adjacent to (cycle-basis complexes).
     """
 
     worker: int
@@ -452,6 +459,8 @@ class WorkerShard:
     lift_seconds: float
     domain: str = "simplicial"
     faces: dict | None = None
+    signs: dict | None = None
+    adjacency: tuple | None = None
 
 
 def shard_faces(shard: WorkerShard, rank: int):
@@ -482,6 +491,7 @@ def build_shard(
     domain: str = "simplicial",
     max_length: int = 4,
     rank: torch.Tensor | None = None,
+    cells: torch.Tensor | None = None,
 ) -> WorkerShard:
     """Lift a worker's core plus halo and keep the cells it owns.
 
@@ -503,12 +513,20 @@ def build_shard(
     rank : torch.Tensor, optional
         Global vertex order that fixes ring owners (cell domain); defaults
         to ``degree_rank``.
+    cells : torch.Tensor, optional
+        Global 2-cells lifted beforehand (cell domain; see
+        ``topobench.distributed.cycles``). The worker keeps its own instead
+        of lifting rings.
 
     Returns
     -------
     WorkerShard
         The worker's lifted and owned cells.
     """
+    if domain == "cell" and cells is not None:
+        from topobench.distributed.cycles import build_cycle_shard
+
+        return build_cycle_shard(worker, edges, part, cells)
     if domain == "cell":
         return _build_ring_shard(worker, edges, part, max_length, rank)
     if domain == "hypergraph":

@@ -10,6 +10,11 @@ the distributed forward needs only the boundary operators' ``expand`` (pull
 ghost nodes), ``fold`` (push ring sums to edge owners) and ``up`` minus
 ``up_diagonal`` for ``A_up``. Encoder, wrapper residuals and the
 ``PropagateSignalDown`` readout are shared with SCN.
+
+On TopoBench's cycle basis (``CellCycleLiftingSelective``) the incidences
+are signed and ``A_up`` is binary (edges sharing at least one cycle); the
+plan then carries signed boundary operators and ``A_up`` as an operator of
+its own (``topobench.distributed.cycles``).
 """
 
 from __future__ import annotations
@@ -149,6 +154,49 @@ def build_ring_reference_batch(
     return batch_vectors(batch)
 
 
+def build_cycle_reference_batch(
+    x_0: torch.Tensor,
+    edge_index: torch.Tensor,
+    y: torch.Tensor,
+    max_length: int | None,
+    feature_lifting: str | None = "ProjectionSum",
+) -> Data:
+    """Lift the whole graph with ``CellCycleLiftingSelective`` (Cluster-TNN's CWN).
+
+    Parameters
+    ----------
+    x_0 : torch.Tensor
+        Node features.
+    edge_index : torch.Tensor
+        Undirected edge index (its order fixes the cycle basis).
+    y : torch.Tensor
+        Node labels.
+    max_length : int or None
+        Longest cycle kept (``max_cell_length``).
+    feature_lifting : str or None, optional
+        ``"ProjectionSum"``, or ``None`` for node features only.
+
+    Returns
+    -------
+    Data
+        Lifted full-graph batch with ``batch_i`` vectors.
+    """
+    from topobench.transforms.liftings.graph2cell.cycle_lifting import (
+        CellCycleLiftingSelective,
+    )
+
+    lifting = CellCycleLiftingSelective(
+        max_cell_length=max_length,
+        adjacency_strategy="pairs",
+        feature_lifting=feature_lifting,
+        neighborhoods=["up_adjacency-1", "down_incidence-2"],
+    )
+    batch = lifting(Data(x=x_0, edge_index=edge_index, y=y))
+    if "x_0" not in batch:
+        batch["x_0"] = x_0
+    return batch_vectors(batch)
+
+
 def cast_ring_batch(batch: Data, dtype: torch.dtype) -> Data:
     """Cast features and the matrices CWN and the readout use.
 
@@ -209,7 +257,9 @@ def cwn_forward(
         Input features per rank (unused when ``encode`` is given).
     boundary : dict
         Boundary operators for ranks 1 and 2 (``expand``, ``fold``, ``up``,
-        ``up_diagonal``).
+        ``up_diagonal``), and optionally ``"adjacency"``, an explicit edge
+        up-adjacency used through ``expand`` (cycle-basis complexes, whose
+        adjacency is binary).
     graph_norm : callable or None
         ``graph_norm(norm_module, x, rank)`` with whole-graph statistics.
     encode : callable, optional
@@ -230,7 +280,9 @@ def cwn_forward(
     x_0 = F.elu(network.proj_0(encoded[0]))
     x_1 = F.elu(network.proj_1(encoded[1]))
     x_2 = F.elu(network.proj_2(encoded[2]))
-    shared = boundary[2].up_diagonal().unsqueeze(1).to(x_1.dtype)
+    adjacency = boundary.get("adjacency")
+    if adjacency is None:  # A_up from B_2: off-diagonal of |B_2||B_2|^T
+        shared = boundary[2].up_diagonal().unsqueeze(1).to(x_1.dtype)
     for index, layer in enumerate(network.layers):
         first, second = layer.conv_1_to_1, layer.conv_0_to_1
         convs = (first.conv_1_to_1, first.conv_2_to_1, second.conv_0_to_1)
@@ -238,7 +290,10 @@ def cwn_forward(
             if conv.att or conv.aggr_norm or conv.update_func is not None:
                 raise NotImplementedError("Only plain sum convolutions.")
         message = x_1 @ first.conv_1_to_1.weight
-        x_up = F.elu(boundary[2].up(message) - shared * message)
+        if adjacency is None:
+            x_up = F.elu(boundary[2].up(message) - shared * message)
+        else:
+            x_up = F.elu(adjacency.expand(message))
         x_cob = F.elu(boundary[2].fold(x_2 @ first.conv_2_to_1.weight))
         x_bnd = F.elu(boundary[1].expand(x_0 @ second.conv_0_to_1.weight))
         x_1 = layer.update_fn(layer.aggregate_fn(x_up + x_cob, x_bnd), x_1)

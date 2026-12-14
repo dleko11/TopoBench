@@ -3,7 +3,10 @@
 ``--model`` selects the domain: SCN on the clique 2-complex, SCCNN
 (``sccnn_custom``) on the clique complex up to ``--complex-dim`` (3 adds
 tetrahedra), CWN on the ring complex (chordless cycles up to
-``--ring-length``).
+``--ring-length``) or, with ``--cwn-cells cycles``, on TopoBench's cycle
+basis (``CellCycleLiftingSelective``, cycles up to ``--max-cycle-length``).
+The cycle basis is global, so rank 0 lifts the whole graph once (cached
+under ``<data-dir>/cycle_basis``) and every process keeps its own cycles.
 
 Both modes share the model, initial weights, split, optimizer, schedule and
 early stopping; they differ only in how the forward pass is computed.
@@ -26,6 +29,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import hashlib
 import json
 import os
 import resource
@@ -46,9 +50,11 @@ from topobench.data.utils.split_utils import random_splitting
 from topobench.distributed import managed
 from topobench.distributed.cwn import (
     CWNNodeClassifier,
+    build_cycle_reference_batch,
     build_ring_reference_batch,
     cast_ring_batch,
 )
+from topobench.distributed.cycles import anchor_counts, cycle_basis_cells
 from topobench.distributed.edhnn import (
     EDHNNNodeClassifier,
     build_hypergraph_reference_batch,
@@ -159,6 +165,21 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--ring-length", type=int, default=4, help="Longest ring (CWN)."
+    )
+    parser.add_argument(
+        "--cwn-cells",
+        choices=["rings", "cycles"],
+        default="rings",
+        help="CWN 2-cells: chordless rings, lifted by each process from its "
+        "halo, or TopoBench's cycle basis (CellCycleLiftingSelective, as in "
+        "Cluster-TNN), lifted once on rank 0 and partitioned.",
+    )
+    parser.add_argument(
+        "--max-cycle-length",
+        type=int,
+        default=9,
+        help="Longest basis cycle kept (--cwn-cells cycles; TopoBench's "
+        "cycle_selective uses 9).",
     )
     parser.add_argument(
         "--n-layers", type=int, default=None, help="Default: the model's."
@@ -413,6 +434,11 @@ def reference_batch(args, x, edge_index, labels, dtype):
     if args.model == "edhnn":  # hyperedge features are never read
         batch = build_hypergraph_reference_batch(x, edge_index, labels)
         return cast_hypergraph_batch(batch, dtype)
+    if args.model == "cwn" and args.cwn_cells == "cycles":
+        batch = build_cycle_reference_batch(
+            x, edge_index, labels, args.max_cycle_length, lift
+        )
+        return cast_ring_batch(batch, dtype)
     if args.model == "cwn":
         batch = build_ring_reference_batch(
             x, edge_index, labels, args.ring_length, feature_lifting=lift
@@ -455,6 +481,65 @@ class FullGraph:
         return self.model(copy.copy(self.batch))
 
 
+_CYCLE_BASES = {}
+
+
+def uses_cycle_basis(args) -> bool:
+    """Whether the run's complex is TopoBench's cycle basis (CWN).
+
+    Returns
+    -------
+    bool
+        ``True`` for ``--model cwn --cwn-cells cycles``.
+    """
+    return (
+        args is not None and args.model == "cwn" and args.cwn_cells == "cycles"
+    )
+
+
+def shared_cycle_basis(args, edge_index, num_nodes):
+    """The graph's cycle basis, lifted once on rank 0 and cached on disk.
+
+    The basis depends on the edge order, so the cache file is keyed by a
+    hash of ``edge_index``. Rank 0 writes it; the other processes wait for
+    the file (no collective, so a long lifting cannot time one out).
+    Repeated calls in a process return the loaded tensor.
+
+    Returns
+    -------
+    tuple[torch.Tensor, float, bool]
+        ``(C, K)`` cycles padded with ``-1``, seconds this process spent
+        (lifting or waiting and loading), and whether rank 0 lifted the
+        graph in this run (``False`` when the cache already existed).
+    """
+    edge_index = edge_index.cpu().contiguous()
+    digest = hashlib.sha1(edge_index.numpy().tobytes()).hexdigest()[:16]
+    path = (
+        Path(args.data_dir)
+        / "cycle_basis"
+        / f"{args.dataset}_n{num_nodes}_L{args.max_cycle_length}_{digest}.pt"
+    )
+    if path in _CYCLE_BASES:
+        return _CYCLE_BASES[path]
+    me = dist.get_rank() if dist.is_initialized() else 0
+    start = time.perf_counter()
+    lifted = False
+    if me == 0 and not path.exists():
+        cycles = cycle_basis_cells(
+            edge_index, num_nodes, args.max_cycle_length
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_suffix(f".{os.getpid()}.tmp")
+        torch.save(cycles, partial)
+        partial.replace(path)  # atomic: readers never see a partial file
+        lifted = True
+    while not path.exists():
+        time.sleep(2)
+    cycles = torch.load(path)
+    _CYCLE_BASES[path] = (cycles, time.perf_counter() - start, lifted)
+    return _CYCLE_BASES[path]
+
+
 class Distributed:
     """This process's share of the halo-distributed forward."""
 
@@ -475,6 +560,16 @@ class Distributed:
         edges = canonical_edges(edge_index, num_nodes)
         architecture = "scn" if args is None else args.model
         spec = MODELS[architecture]
+        cells, cycle_timings = None, {}
+        if uses_cycle_basis(args):
+            cells, seconds, lifted = shared_cycle_basis(
+                args, edge_index, num_nodes
+            )
+            cycle_timings = {
+                "cycle_basis_seconds": seconds,
+                "cycle_basis_lifted": lifted,
+                "cycle_basis_cells": cells.size(0),
+            }
         self.plan = build_local_plan(
             edges,
             part,
@@ -484,7 +579,9 @@ class Distributed:
             complex_dim=2 if args is None else args.complex_dim,
             domain=spec["domain"],
             max_length=4 if args is None else args.ring_length,
+            cells=cells,
         )
+        self.plan.timings.update(cycle_timings)
         start = time.perf_counter()
         self.forward = DistributedModel(
             model,
@@ -1020,8 +1117,9 @@ def training_subgraph(x, edge_index, labels, code):
 def partition_weights(args, edge_index, num_nodes):
     """Cell-weighted METIS vertex weights for the model's complex.
 
-    Nodes, edges and triangles are split over their vertices; rings (CWN) and
-    tetrahedra (SCCNN, dimension 3) count fully at their owner.
+    Nodes, edges and triangles are split over their vertices; rings and
+    basis cycles (CWN) and tetrahedra (SCCNN, dimension 3) count fully at
+    their owner.
 
     Returns
     -------
@@ -1034,7 +1132,10 @@ def partition_weights(args, edge_index, num_nodes):
         edges = canonical_edges(edge_index, num_nodes)
         return 1 + torch.bincount(edges.flatten(), minlength=num_nodes)
     owned = None
-    if args.model == "cwn" or (
+    if uses_cycle_basis(args):  # a cycle is owned by its walk's start
+        cycles, _, _ = shared_cycle_basis(args, edge_index, num_nodes)
+        owned = anchor_counts(cycles, num_nodes)
+    elif args.model == "cwn" or (
         args.model == "sccnn" and args.complex_dim >= 3
     ):
         edges = canonical_edges(edge_index, num_nodes)
@@ -1113,6 +1214,8 @@ def model_tag(args) -> str:
     str
         ``""`` or ``"_<model>"``.
     """
+    if uses_cycle_basis(args):
+        return "_cwn_cycles"
     return "" if args.model == "scn" else f"_{args.model}"
 
 
@@ -1192,6 +1295,9 @@ def main() -> None:
     if spec.get("inductive"):
         graphs["train"] = training_subgraph(x, edge_index, labels, code)
 
+    if distributed and uses_cycle_basis(args):
+        for gx, gedges, _, _ in graphs.values():  # every process waits here
+            shared_cycle_basis(args, gedges, gx.size(0))
     parts = {}
     partition_seconds = 0.0
     if distributed:
@@ -1340,8 +1446,14 @@ def main() -> None:
         )
         if run is not None:
             processes = report["processes"]
+            cycle_basis = {
+                key: value
+                for key, value in processes[0]["timings"].items()
+                if key.startswith("cycle_basis")
+            }  # rank 0's: lifting time when it lifted in this run
             run.summary.update(
                 {
+                    **cycle_basis,
                     "stopped_epoch": report["history"][-1]["epoch"],
                     "mean_epoch_seconds": report["mean_epoch_seconds"],
                     "train_wall_seconds": report["train_wall_seconds"],

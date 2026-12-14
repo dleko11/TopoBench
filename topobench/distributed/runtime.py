@@ -458,8 +458,10 @@ class LocalPlan:
         Lifted and owned cells.
     global_counts : list[int]
         Cells per rank across all processes.
-    boundary : dict[int, TorchDistBoundaryOperator]
-        Distributed boundary matrices for ranks 1 and 2.
+    boundary : dict
+        Distributed boundary matrices for ranks 1 and 2 (and 3 for
+        tetrahedra), plus ``"adjacency"`` when the complex has an explicit
+        binary edge up-adjacency (cycle basis).
     traffic : TrafficLog
         Communication log shared by the operators.
     timings : dict[str, float]
@@ -473,6 +475,111 @@ class LocalPlan:
     timings: dict
 
 
+def _exchange_operator(
+    faces: torch.Tensor,
+    columns: torch.Tensor,
+    values: torch.Tensor,
+    own_keys: torch.Tensor,
+    num_cofaces: int,
+    part: torch.Tensor,
+    num_nodes: int,
+    device: torch.device,
+    traffic: TrafficLog,
+    name: str,
+) -> TorchDistBoundaryOperator:
+    """Wire one distributed operator: resolve its faces locally or at owners.
+
+    Parameters
+    ----------
+    faces : torch.Tensor
+        Face of every entry, as a sorted vertex tuple.
+    columns : torch.Tensor
+        Local coface column of every entry.
+    values : torch.Tensor
+        Value of every entry, on ``device`` in the compute dtype.
+    own_keys : torch.Tensor
+        Sorted keys of this process's owned faces.
+    num_cofaces : int
+        Owned cofaces (columns of the local block).
+    part : torch.Tensor
+        Process id of every node; a face belongs to its first vertex's.
+    num_nodes : int
+        Number of nodes.
+    device : torch.device
+        Device for the local matrix and the exchanges.
+    traffic : TrafficLog
+        Communication log.
+    name : str
+        Prefix for log records.
+
+    Returns
+    -------
+    TorchDistBoundaryOperator
+        The local block and its exchange plan.
+
+    Raises
+    ------
+    RuntimeError
+        If a face is missing at its owner (insufficient halo).
+    """
+    me, world = dist.get_rank(), dist.get_world_size()
+    owners = part[faces[:, 0]]
+    face_keys = encode_simplices(faces, num_nodes)
+    is_ghost = owners != me
+    rows = torch.empty(faces.size(0), dtype=torch.long)
+    position = torch.searchsorted(own_keys, face_keys[~is_ghost])
+    if position.numel() and not torch.equal(
+        own_keys[position.clamp(max=own_keys.numel() - 1)],
+        face_keys[~is_ghost],
+    ):
+        raise RuntimeError("An owned face is missing locally.")
+    rows[~is_ghost] = position
+
+    # Unique ghost faces sorted by (owner, key): the ghost-buffer order.
+    if bool(is_ghost.any()):
+        requests, inverse = torch.unique(
+            torch.stack([owners[is_ghost], face_keys[is_ghost]], dim=1),
+            dim=0,
+            return_inverse=True,
+        )
+    else:
+        requests = torch.empty((0, 2), dtype=torch.long)
+        inverse = torch.empty(0, dtype=torch.long)
+    rows[is_ghost] = own_keys.numel() + inverse
+    recv_counts = torch.bincount(requests[:, 0], minlength=world)
+    send_counts = _all_to_all_counts(recv_counts.to(device)).cpu()
+    asked = torch.empty(
+        int(send_counts.sum()), dtype=torch.long, device=device
+    )
+    dist.all_to_all_single(
+        asked,
+        requests[:, 1].contiguous().to(device),
+        send_counts.tolist(),
+        recv_counts.tolist(),
+    )
+    asked = asked.cpu()
+    send_index = torch.searchsorted(own_keys, asked)
+    if asked.numel() and not torch.equal(
+        own_keys[send_index.clamp(max=max(own_keys.numel() - 1, 0))], asked
+    ):
+        raise RuntimeError(
+            "A requested face is missing at its owner; the halo does not "
+            "cover every face of the owned cells."
+        )
+    return TorchDistBoundaryOperator(
+        rows=rows.to(device),
+        cols=columns.to(device),
+        values=values,
+        shape=(own_keys.numel() + requests.size(0), num_cofaces),
+        num_owned_faces=own_keys.numel(),
+        send_index=send_index.to(device),
+        send_counts=send_counts.tolist(),
+        recv_counts=recv_counts.tolist(),
+        traffic=traffic,
+        name=name,
+    )
+
+
 def build_local_plan(
     edges: torch.Tensor,
     part: torch.Tensor,
@@ -483,6 +590,7 @@ def build_local_plan(
     domain: str = "simplicial",
     max_length: int = 4,
     rank_order: torch.Tensor | None = None,
+    cells: torch.Tensor | None = None,
 ) -> LocalPlan:
     """Lift this process's piece and wire up its exchanges.
 
@@ -507,6 +615,11 @@ def build_local_plan(
     rank_order : torch.Tensor, optional
         Global vertex order fixing ring owners (cell domain; defaults to
         decreasing degree, which every process computes identically).
+    cells : torch.Tensor, optional
+        Global 2-cells lifted beforehand (cell domain), e.g. TopoBench's
+        cycle basis (``topobench.distributed.cycles``). The plan then has
+        signed incidences and an ``"adjacency"`` operator, the binary edge
+        up-adjacency CWN uses in place of ``B_2 B_2^T``.
 
     Returns
     -------
@@ -518,11 +631,17 @@ def build_local_plan(
     RuntimeError
         If an owner does not have a requested face (insufficient halo).
     """
-    me, world = dist.get_rank(), dist.get_world_size()
     timings = {}
     start = time.perf_counter()
     shard = build_shard(
-        me, edges, part, complex_dim, domain, max_length, rank_order
+        dist.get_rank(),
+        edges,
+        part,
+        complex_dim,
+        domain,
+        max_length,
+        rank_order,
+        cells=cells,
     )
     timings["lift_seconds"] = time.perf_counter() - start
 
@@ -540,66 +659,37 @@ def build_local_plan(
     dist.all_reduce(counts)
     traffic = TrafficLog()
     boundary = {}
+    signs = shard.signs or {}
     for rank in range(1, complex_dim + 1):
         faces, columns = shard_faces(shard, rank)
-        owners = part[faces[:, 0]]
-        face_keys = encode_simplices(faces, num_nodes)
-        is_ghost = owners != me
-        own_keys = keys[rank - 1]
-        rows = torch.empty(faces.size(0), dtype=torch.long)
-        position = torch.searchsorted(own_keys, face_keys[~is_ghost])
-        if position.numel() and not torch.equal(
-            own_keys[position.clamp(max=own_keys.numel() - 1)],
-            face_keys[~is_ghost],
-        ):
-            raise RuntimeError("An owned face is missing locally.")
-        rows[~is_ghost] = position
-
-        # Unique ghost faces sorted by (owner, key): the ghost-buffer order.
-        if bool(is_ghost.any()):
-            requests, inverse = torch.unique(
-                torch.stack([owners[is_ghost], face_keys[is_ghost]], dim=1),
-                dim=0,
-                return_inverse=True,
-            )
-        else:
-            requests = torch.empty((0, 2), dtype=torch.long)
-            inverse = torch.empty(0, dtype=torch.long)
-        rows[is_ghost] = own_keys.numel() + inverse
-        recv_counts = torch.bincount(requests[:, 0], minlength=world)
-        send_counts = _all_to_all_counts(recv_counts.to(device)).cpu()
-        asked = torch.empty(
-            int(send_counts.sum()), dtype=torch.long, device=device
+        values = signs.get(rank)
+        if values is None:
+            values = torch.ones(faces.size(0))
+        boundary[rank] = _exchange_operator(
+            faces,
+            columns,
+            values.to(device=device, dtype=dtype),
+            keys[rank - 1],
+            shard.owned[rank].size(0),
+            part,
+            num_nodes,
+            device,
+            traffic,
+            f"B{rank}",
         )
-        dist.all_to_all_single(
-            asked,
-            requests[:, 1].contiguous().to(device),
-            send_counts.tolist(),
-            recv_counts.tolist(),
-        )
-        asked = asked.cpu()
-        send_index = torch.searchsorted(own_keys, asked)
-        if asked.numel() and not torch.equal(
-            own_keys[send_index.clamp(max=max(own_keys.numel() - 1, 0))], asked
-        ):
-            raise RuntimeError(
-                "A requested face is missing at its owner; the halo does not "
-                "cover every face of the owned cells."
-            )
-        boundary[rank] = TorchDistBoundaryOperator(
-            rows=rows.to(device),
-            cols=columns.to(device),
-            values=torch.ones(rows.numel(), dtype=dtype, device=device),
-            shape=(
-                own_keys.numel() + requests.size(0),
-                shard.owned[rank].size(0),
-            ),
-            num_owned_faces=own_keys.numel(),
-            send_index=send_index.to(device),
-            send_counts=send_counts.tolist(),
-            recv_counts=recv_counts.tolist(),
-            traffic=traffic,
-            name=f"B{rank}",
+    if shard.adjacency is not None:
+        faces, columns = shard.adjacency
+        boundary["adjacency"] = _exchange_operator(
+            faces,
+            columns,
+            torch.ones(faces.size(0), device=device, dtype=dtype),
+            keys[1],
+            shard.owned[1].size(0),
+            part,
+            num_nodes,
+            device,
+            traffic,
+            "A1",
         )
     timings["exchange_setup_seconds"] = time.perf_counter() - start
     return LocalPlan(

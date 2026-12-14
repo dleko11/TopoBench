@@ -1,8 +1,9 @@
 """Real ``torch.distributed`` runtime (gloo, 3 CPU processes) vs TopoBench's full graph.
 
-For SCN, SCCNN (with tetrahedra), CWN (rings) and EDHNN (one-hop
-hypergraph), each process builds only its own piece of the complex, and the
-gathered logits and all-reduced gradients must equal the full-graph ones.
+For SCN, SCCNN (with tetrahedra), CWN (rings, and TopoBench's cycle basis
+lifted once and partitioned) and EDHNN (one-hop hypergraph), each process
+builds only its own piece of the complex, and the gathered logits and
+all-reduced gradients must equal the full-graph ones.
 """
 
 import socket
@@ -15,9 +16,11 @@ import torch.nn.functional as F
 
 from topobench.distributed.cwn import (
     CWNNodeClassifier,
+    build_cycle_reference_batch,
     build_ring_reference_batch,
     cast_ring_batch,
 )
+from topobench.distributed.cycles import cycle_basis_cells
 from topobench.distributed.edhnn import (
     EDHNNNodeClassifier,
     build_hypergraph_reference_batch,
@@ -80,6 +83,14 @@ def _setup(model_name, encoder_first, x, edge_index, y):
             torch.float64,
         )
         plan_args = dict(domain="cell", max_length=4)
+    elif model_name == "cwn_cycles":  # cycle basis lifted once, partitioned
+        model = CWNNodeClassifier(x.size(1), 6, 3, 2)
+        batch = cast_ring_batch(
+            build_cycle_reference_batch(x, edge_index, y, 6, lift),
+            torch.float64,
+        )
+        cells = cycle_basis_cells(edge_index, x.size(0), 6)
+        plan_args = dict(domain="cell", cells=cells)
     else:
         model = EDHNNNodeClassifier(x.size(1), 6, 3, 1, dropout=0.0)
         batch = cast_hypergraph_batch(
@@ -122,7 +133,7 @@ def _worker(rank, port, model_name, encoder_first, queue, chunk_bytes=None):
             torch.device("cpu"),
             torch.float64,
             encoder_first=encoder_first,
-            architecture=model_name,
+            architecture=model_name.split("_")[0],
             keep_stages=chunk_bytes is None,
         )
         nodes = plan.shard.core
@@ -160,7 +171,9 @@ def _free_port():
 
 
 @pytest.mark.parametrize("encoder_first", [False, True])
-@pytest.mark.parametrize("model_name", ["scn", "sccnn", "cwn", "edhnn"])
+@pytest.mark.parametrize(
+    "model_name", ["scn", "sccnn", "cwn", "cwn_cycles", "edhnn"]
+)
 def test_runtime_matches_full_graph(model_name, encoder_first):
     context = mp.get_context("spawn")
     queue = context.SimpleQueue()
