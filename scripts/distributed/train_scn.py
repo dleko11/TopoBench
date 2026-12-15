@@ -182,6 +182,15 @@ def parse_args() -> argparse.Namespace:
         "cycle_selective uses 9).",
     )
     parser.add_argument(
+        "--drop-crossing",
+        type=int,
+        default=0,
+        help="Ablation: split the graph into this many METIS parts (PyG "
+        "ClusterData, Cluster-TNN's partitioner) and remove every edge "
+        "between parts, and with it every cell that spans parts; training "
+        "stays full batch. 0 keeps the whole graph.",
+    )
+    parser.add_argument(
         "--n-layers", type=int, default=None, help="Default: the model's."
     )
     parser.add_argument("--proj-dropout", type=float, default=0.3)
@@ -347,6 +356,30 @@ def load_dataset(name: str, data_dir: str, feature_dim: int):
         data.y.float() if DATASETS[name].get("multilabel") else data.y.long()
     )
     return x, torch.cat([edges, edges.flip(0)], dim=1), labels, fixed
+
+
+def drop_crossing_edges(edge_index, num_nodes, num_parts, distributed, me):
+    """Keep only the edges inside the parts of a METIS partition (ablation).
+
+    Rank 0 partitions and broadcasts, so every process drops the same
+    edges. A clique or ring with vertices in two parts has an edge between
+    them, so no lifted cell spans parts.
+
+    Returns
+    -------
+    tuple[torch.Tensor, float]
+        The kept edge index and the share of edges dropped.
+    """
+    part = torch.empty(num_nodes, dtype=torch.long)
+    if me == 0:
+        part = partition_nodes(edge_index, num_nodes, num_parts, "metis")
+    if distributed:
+        device = "cuda" if dist.get_backend() == "nccl" else "cpu"
+        shared = part.to(device)
+        dist.broadcast(shared, src=0)
+        part = shared.cpu()
+    keep = part[edge_index[0]] == part[edge_index[1]]
+    return edge_index[:, keep], 1.0 - keep.float().mean().item()
 
 
 def split_masks(
@@ -1214,9 +1247,12 @@ def model_tag(args) -> str:
     str
         ``""`` or ``"_<model>"``.
     """
+    tag = "" if args.model == "scn" else f"_{args.model}"
     if uses_cycle_basis(args):
-        return "_cwn_cycles"
-    return "" if args.model == "scn" else f"_{args.model}"
+        tag = "_cwn_cycles"
+    if args.drop_crossing:
+        tag += f"_drop{args.drop_crossing}"
+    return tag
 
 
 def main() -> None:
@@ -1268,6 +1304,16 @@ def main() -> None:
         )
     if distributed and me == 0:
         dist.barrier()
+    if args.drop_crossing:
+        edge_index, args.dropped_edge_share = drop_crossing_edges(
+            edge_index, x.size(0), args.drop_crossing, distributed, me
+        )
+        if me == 0:
+            print(
+                f"drop-crossing {args.drop_crossing}: dropped "
+                f"{args.dropped_edge_share:.4f} of the edges",
+                flush=True,
+            )
     run = None
     if args.wandb_project and me == 0 and args.mode != "check":
         import wandb

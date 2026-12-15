@@ -13,6 +13,10 @@
 # constant lr (one step per epoch makes StepLR(50) stop training early), and
 # stay on fold 0.
 #
+# DROP=P (ablation): remove every edge between the parts of a METIS
+# partition into P parts (Cluster-TNN's partitioner; P=2048 gives its
+# clusters), and with it every cell spanning parts, and train full batch.
+#
 # 0. Optional (CHECK="model ..."): float64 equivalence check of NPROC
 #    processes against the full graph on rank 0, for 5 training steps.
 # 1. Probe: each model for 2 epochs with a check every epoch, on NPROC GPUs
@@ -31,6 +35,7 @@ DATA_DIR="${DATA_DIR:-datasets}"
 NPROC="${NPROC:-6}"
 MODELS="${MODELS:-scn sccnn}"
 CHECK="${CHECK:-}"
+DROP="${DROP:-}"
 OUT="${OUT:-logs/distributed/tolokers}"
 PROJECT="${WANDB_PROJECT:-partition-before-lift}"
 ENTITY="${WANDB_ENTITY:-topobench-scalability}"
@@ -50,6 +55,8 @@ model_flags() {
     esac
 }
 
+label() { echo "$1${DROP:+_drop$DROP}"; }  # model name in runs and groups
+
 # ours MODEL GROUP NAME NPROC ARGS... (empty GROUP: no wandb)
 ours() {
     local model="$1" group="$2" name="$3" nproc="$4"
@@ -67,6 +74,7 @@ ours() {
         "$TORCHRUN" --nproc_per_node "$nproc" --master_port 29740 \
         scripts/distributed/train_scn.py --mode "${MODE:-dist}" \
         --encoder-first $(model_flags "$model") \
+        ${DROP:+--drop-crossing "$DROP"} \
         --dataset tolokers --data-seed 0 \
         --data-dir "$DATA_DIR" --hidden 128 --weight-decay 0 \
         --proj-dropout 0 --lr-step 0 --out "$OUT/${group:-probe}/$name" \
@@ -88,7 +96,7 @@ EOF
 
 # --- 0. Equivalence check ------------------------------------------------------
 for model in $CHECK; do
-    MODE=check ours "$model" "" "tolokers_${model}_check_P${NPROC}" "$NPROC" \
+    MODE=check ours "$model" "" "tolokers_$(label "$model")_check_P${NPROC}" "$NPROC" \
         --lr 0.001 --seed 42 --check-steps 5
 done
 
@@ -96,11 +104,11 @@ done
 check=(--lr 0.001 --seed 42 --max-epochs 2 --val-every 1 --patience 5)
 FITS=""
 for model in $MODELS; do
-    if ours "$model" "" "tolokers_${model}_probe_P${NPROC}" "$NPROC" \
+    if ours "$model" "" "tolokers_$(label "$model")_probe_P${NPROC}" "$NPROC" \
         "${check[@]}"; then
         FITS="$FITS $model"
     fi
-    ours "$model" "" "tolokers_${model}_probe_P1" 1 "${check[@]}"
+    ours "$model" "" "tolokers_$(label "$model")_probe_P1" 1 "${check[@]}"
 done
 log "fits on $NPROC GPUs:$FITS"
 
@@ -108,15 +116,16 @@ log "fits on $NPROC GPUs:$FITS"
 protocol=(--max-epochs 1500 --val-every 10 --patience 13)
 for model in $FITS; do
     for lr in 0.001 0.003 0.01; do
-        ours "$model" "tolokers-${model}-grid" "tolokers_${model}_lr${lr}" \
+        ours "$model" "tolokers-$(label "$model")-grid" \
+            "tolokers_$(label "$model")_lr${lr}" \
             "$NPROC" "${protocol[@]}" --lr "$lr" --seed 42
     done
-    best=$(best_lr "$OUT/tolokers-${model}-grid")
-    log "$model best grid lr ${best:-none}"
+    best=$(best_lr "$OUT/tolokers-$(label "$model")-grid")
+    log "$(label "$model") best grid lr ${best:-none}"
     [[ -z "$best" ]] && continue
     for i in 0 1 2 3 4; do
-        ours "$model" "tolokers-${model}-dist" \
-            "tolokers_${model}_dist_seed$i" "$NPROC" "${protocol[@]}" \
+        ours "$model" "tolokers-$(label "$model")-dist" \
+            "tolokers_$(label "$model")_dist_seed$i" "$NPROC" "${protocol[@]}" \
             --lr "$best" --seed "$((42 + i))"
     done
 done
